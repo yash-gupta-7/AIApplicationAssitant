@@ -14,11 +14,37 @@
  *        hiring_manager_name?) -> { run_id } (201)
  *   GET  /runs/{run_id} -> { status, new_version_id, change_report,
  *        rejected_edits } (200)
+ *   GET  /runs/{run_id}/download/{artifact} (backend/app/reports/routes.py,
+ *        Task 22) -> one of six output artifacts for a completed run:
+ *        `tex` (text/x-tex), `pdf` (application/pdf), `ats_report` /
+ *        `quality_report` / `diff_report` (application/json, the
+ *        `ATSReport` / `QualityReport` / `{change_report, rejected_edits}`
+ *        payloads respectively), `linkedin_message` (text/plain, just the
+ *        message body). 404s if the run/artifact doesn't exist or wasn't
+ *        produced for this run (e.g. `linkedin_message` when generation
+ *        failed) -- callers should treat a 404 here as "unavailable", not
+ *        a hard error.
+ *
+ *        NOTE (Task 25 discrepancy): the Task 25 brief describes the
+ *        review page as consuming `ats_report`/`quality_report`/
+ *        `linkedin_message` directly off the `GET /runs/{run_id}` payload.
+ *        That is not what the backend actually returns --
+ *        `TailoringRunResponse` (`backend/app/pipeline/routes.py`) only
+ *        has `status`/`new_version_id`/`change_report`/`rejected_edits`.
+ *        The three report artifacts only exist via this download endpoint
+ *        (Task 22), so the review page fetches them separately via
+ *        `getAtsReport`/`getQualityReport`/`getLinkedInMessage` below.
+ *
+ *        This endpoint also requires `Authorization: Bearer <token>`
+ *        (`get_current_user` via `HTTPBearer`, same as every other route),
+ *        which a plain `<a href>` cannot send -- a bare link would 401.
+ *        `downloadArtifact` below fetches the artifact with the auth
+ *        header, then triggers a client-side blob download instead.
  *
  * All authenticated requests send `Authorization: Bearer <token>`.
  */
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+export const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
 const TOKEN_KEY = "resume_tailoring_agent_token";
 
@@ -81,12 +107,70 @@ export interface StartTailoringResponse {
   run_id: string;
 }
 
+// --- Diff / change-report types (see backend/app/diffing/diff_engine.py)
+// -------------------------------------------------------------------------
+
+export interface DiffToken {
+  text: string;
+  op: "equal" | "insert" | "delete";
+}
+
+export interface ChangeReportEntry {
+  block_id: string;
+  original: string;
+  updated: string;
+  reason: string;
+  word_diff: DiffToken[];
+}
+
 export interface TailoringRunResponse {
   status: string;
   new_version_id: string | null;
-  change_report: unknown[] | null;
+  change_report: ChangeReportEntry[] | null;
   rejected_edits: string[] | null;
 }
+
+// --- Report types (see backend/app/ats/report.py and
+// backend/app/quality/analyzer.py) --------------------------------------
+
+export interface ATSReport {
+  score: number;
+  keyword_coverage: Record<string, boolean>;
+  missing_keywords: string[];
+  strengths: string[];
+  weaknesses: string[];
+  suggestions: string[];
+}
+
+export type QualityIssueType =
+  | "weak_verb"
+  | "passive_voice"
+  | "grammar"
+  | "repetition"
+  | "long_sentence"
+  | "clarity";
+
+export interface QualityFinding {
+  block_id: string;
+  issue_type: QualityIssueType;
+  detail: string;
+  suggestion: string;
+}
+
+export interface QualityReport {
+  overall_score: number;
+  findings: QualityFinding[];
+}
+
+/** The six artifacts `GET /runs/{run_id}/download/{artifact}` can serve
+ * (see `backend/app/reports/routes.py::_VALID_ARTIFACTS`). */
+export type DownloadArtifact =
+  | "tex"
+  | "pdf"
+  | "ats_report"
+  | "quality_report"
+  | "diff_report"
+  | "linkedin_message";
 
 export class ApiError extends Error {
   status: number;
@@ -234,4 +318,88 @@ export async function getRun(runId: string): Promise<TailoringRunResponse> {
     headers: { ...authHeaders() },
   });
   return handleResponse<TailoringRunResponse>(res);
+}
+
+// --- Report artifacts (Task 22's download endpoints; see the discrepancy
+// note at the top of this file) -----------------------------------------
+
+export async function getAtsReport(runId: string): Promise<ATSReport> {
+  const res = await fetch(`${API_URL}/runs/${runId}/download/ats_report`, {
+    method: "GET",
+    headers: { ...authHeaders() },
+  });
+  return handleResponse<ATSReport>(res);
+}
+
+export async function getQualityReport(runId: string): Promise<QualityReport> {
+  const res = await fetch(`${API_URL}/runs/${runId}/download/quality_report`, {
+    method: "GET",
+    headers: { ...authHeaders() },
+  });
+  return handleResponse<QualityReport>(res);
+}
+
+/** `linkedin_message` is served as `text/plain` (just the message body),
+ * not JSON, so this can't reuse `handleResponse`. */
+export async function getLinkedInMessage(runId: string): Promise<string> {
+  const res = await fetch(`${API_URL}/runs/${runId}/download/linkedin_message`, {
+    method: "GET",
+    headers: { ...authHeaders() },
+  });
+  if (!res.ok) {
+    let detail = res.statusText || `Request failed with status ${res.status}`;
+    try {
+      const body = (await res.json()) as { detail?: unknown };
+      if (typeof body?.detail === "string") detail = body.detail;
+    } catch {
+      // Non-JSON/empty error body — fall back to statusText.
+    }
+    throw new ApiError(detail, res.status);
+  }
+  return res.text();
+}
+
+const _DOWNLOAD_FILENAMES: Record<DownloadArtifact, string> = {
+  tex: "tailored_resume.tex",
+  pdf: "tailored_resume.pdf",
+  ats_report: "ats_report.json",
+  quality_report: "quality_report.json",
+  diff_report: "diff_report.json",
+  linkedin_message: "linkedin_message.txt",
+};
+
+/** Fetches one of a run's six downloadable artifacts with the auth header
+ * attached (a bare `<a href>` can't send `Authorization`, so the download
+ * links in the review UI intercept the click and call this instead), then
+ * triggers a client-side save via a temporary object URL. */
+export async function downloadArtifact(
+  runId: string,
+  artifact: DownloadArtifact
+): Promise<void> {
+  const res = await fetch(`${API_URL}/runs/${runId}/download/${artifact}`, {
+    method: "GET",
+    headers: { ...authHeaders() },
+  });
+  if (!res.ok) {
+    let detail = res.statusText || `Request failed with status ${res.status}`;
+    try {
+      const body = (await res.json()) as { detail?: unknown };
+      if (typeof body?.detail === "string") detail = body.detail;
+    } catch {
+      // Non-JSON/empty error body — fall back to statusText.
+    }
+    throw new ApiError(detail, res.status);
+  }
+  const blob = await res.blob();
+  const url = window.URL.createObjectURL(blob);
+  try {
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = _DOWNLOAD_FILENAMES[artifact];
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+  } finally {
+    window.URL.revokeObjectURL(url);
+  }
 }
