@@ -9,6 +9,7 @@ services:
       LLM_PROVIDER: anthropic
       LLM_API_KEY: ${LLM_API_KEY:-}
       JWT_SECRET: ${JWT_SECRET:-dev-secret-change-me}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
     volumes:
       - ./backend/app:/app/app
     depends_on:

@@ -22,6 +22,9 @@ class Settings(BaseSettings):
             "anthropic" or "openai".
         LLM_API_KEY: API key for the configured LLM provider.
         JWT_SECRET: Secret used to sign/verify auth JWTs.
+        CORS_ORIGINS: Comma-separated list of origins allowed to make
+            cross-origin requests to the API (e.g. the frontend's dev
+            server). Defaults to the frontend's docker-compose port.
     """
 
     model_config = SettingsConfigDict(
@@ -36,6 +39,12 @@ class Settings(BaseSettings):
     LLM_PROVIDER: str = "anthropic"
     LLM_API_KEY: str = ""
     JWT_SECRET: str = "dev-secret-change-me"
+    CORS_ORIGINS: str = "http://localhost:3000"
+
+    @property
+    def cors_origins_list(self) -> list[str]:
+        """CORS_ORIGINS split into a list, ignoring blank entries."""
+        return [origin.strip() for origin in self.CORS_ORIGINS.split(",") if origin.strip()]
 
 
 settings = Settings()
