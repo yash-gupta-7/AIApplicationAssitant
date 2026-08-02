@@ -34,5 +34,10 @@ dev = [
 requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
+[tool.pytest.ini_options]
+markers = [
+    "requires_latex: test shells out to pdflatex; requires a TeX distribution on PATH (e.g. inside the backend Docker image).",
+]
+
 [tool.setuptools.packages.find]
 include = ["app*"]
