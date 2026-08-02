@@ -13,6 +13,7 @@ from __future__ import annotations
 from sqlalchemy.orm import Session
 
 from app.db.models import MasterResume, ResumeVersion, User
+from app.pipeline.orchestrator import TailoringResult
 from app.resumes.storage import ResumeStorage
 
 
@@ -99,6 +100,77 @@ def list_versions(db: Session, user: User, master_resume_id: str) -> list[Resume
         .order_by(ResumeVersion.version_number)
         .all()
     )
+
+
+def get_owned_resume_version(db: Session, user: User, version_id: str) -> ResumeVersion:
+    """Return the ``ResumeVersion`` with ``version_id`` iff it belongs (via
+    its master resume) to ``user``. Raises ``ResumeVersionNotFoundError``
+    otherwise (including when it belongs to someone else) so callers can
+    404 uniformly, matching ``_get_owned_master_resume``'s convention.
+
+    Unlike ``list_versions``/``restore_version``, the caller here (the
+    tailoring route) only has a bare version id -- not a master resume id
+    from the URL -- so ownership is checked by joining through
+    ``MasterResume`` instead.
+    """
+    version = (
+        db.query(ResumeVersion)
+        .join(MasterResume, ResumeVersion.master_resume_id == MasterResume.id)
+        .filter(ResumeVersion.id == version_id, MasterResume.user_id == user.id)
+        .first()
+    )
+    if version is None:
+        raise ResumeVersionNotFoundError(version_id)
+    return version
+
+
+def create_version_from_pipeline_result(
+    db: Session,
+    storage: ResumeStorage,
+    user: User,
+    source_version: ResumeVersion,
+    result: TailoringResult,
+) -> ResumeVersion:
+    """Persist a tailoring run's output as a new, append-only
+    ``ResumeVersion`` under ``source_version``'s master resume.
+
+    Stores the patched ``.tex`` (and the compiled PDF, when compilation
+    succeeded) in ``storage``, and -- unlike ``create_master_resume``/
+    ``restore_version``, which still write a placeholder ``{}`` -- actually
+    populates ``json_snapshot`` from ``result.new_resume_json``, so a later
+    tailoring run against this version can use the fast ``json_snapshot``
+    path in ``app.pipeline.orchestrator.load_resume_json`` instead of
+    falling back to re-parsing the ``.tex``.
+    """
+    master_resume_id = source_version.master_resume_id
+
+    latest_version_number = (
+        db.query(ResumeVersion.version_number)
+        .filter(ResumeVersion.master_resume_id == master_resume_id)
+        .order_by(ResumeVersion.version_number.desc())
+        .first()[0]
+    )
+    new_version_number = latest_version_number + 1
+
+    tex_storage_key = f"{user.id}/{master_resume_id}/v{new_version_number}.tex"
+    storage.save(tex_storage_key, result.patched_tex.encode("utf-8"))
+
+    if result.pdf_bytes is not None:
+        pdf_storage_key = f"{user.id}/{master_resume_id}/v{new_version_number}.pdf"
+        storage.save(pdf_storage_key, result.pdf_bytes)
+
+    new_version = ResumeVersion(
+        master_resume_id=master_resume_id,
+        version_number=new_version_number,
+        tex_storage_key=tex_storage_key,
+        json_snapshot=result.new_resume_json.model_dump(mode="json"),
+        parent_version_id=source_version.id,
+    )
+    db.add(new_version)
+    db.commit()
+    db.refresh(new_version)
+
+    return new_version
 
 
 def restore_version(
