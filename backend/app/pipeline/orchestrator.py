@@ -1,0 +1,235 @@
+"""End-to-end tailoring pipeline: one ``ResumeVersion`` + one job
+description in, a tailored ``.tex``/PDF plus a change report out.
+
+This module owns no logic of its own beyond sequencing; every step is a
+call into the module that already implements it (``app.jd.analyzer``,
+``app.ranking.section_ranker``, ``app.llm.block_editor``,
+``app.validation.validator``, ``app.latex.reassembler``,
+``app.latex.compiler``, ``app.diffing.diff_engine``). What it does own is
+the *failure policy* between those steps:
+
+* A block whose edit fails validation -- or whose LLM call never produced
+  parseable JSON (``BlockEditError``) -- is dropped, not retried further
+  and never partially applied: its original text stands, and the reason is
+  recorded in ``TailoringResult.rejected_edits``. One bad block never
+  costs the run its other edits.
+* A resume that fails *whole-document* validation is a different class of
+  failure: the damage (a removed section, mutated contact details, a
+  gutted word count) is a property of the combination of edits, not of any
+  single one. There is no sound way to attribute it to one block, so the
+  entire run's edits are discarded and the original resume is returned
+  with a single top-level ``rejected_edits`` entry.
+
+Section/block eligibility
+-------------------------
+Only ``summary``/``bullet``/``project_description`` blocks are ever sent to
+the LLM. ``heading`` blocks are the company/title/date lines
+(``\\textbf{Software Engineer}, Acme Corp \\hfill 2022--Present``) and
+bullet-less section bodies (Skills, Education) -- factual identifiers where
+a rephrase carries fabrication risk with no tailoring upside, so they are
+skipped structurally rather than being sent out and rejected afterwards.
+Education/Certifications are skipped wholesale for the same reason
+``app.validation.validator`` re-checks them: they are never eligible.
+
+Ranking
+-------
+``rank_sections`` decides the *order* sections are processed in (most
+JD-relevant first, which matters once a run is budget/time limited), never
+*whether* a block is processed. Every eligible, unlocked block is edited on
+every run regardless of its section's score.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+from pydantic import BaseModel
+
+from app.db.models import ResumeVersion
+from app.diffing.diff_engine import ChangeReport, build_change_report
+from app.embeddings.client import EmbeddingClient
+from app.latex.compiler import compile_tex
+from app.latex.json_model import ResumeJSON, to_resume_json
+from app.latex.parser import parse_tex
+from app.latex.reassembler import reassemble
+from app.llm.block_editor import BlockEditError, BlockEditResult, edit_block
+from app.llm.client import LLMClient
+from app.jd.analyzer import analyze_jd
+from app.ranking.section_ranker import rank_sections
+from app.resumes.storage import ResumeStorage
+from app.validation.validator import validate_edit, validate_resume
+
+__all__ = ["PipelineDeps", "TailoringResult", "run_tailoring", "load_resume_json"]
+
+# Block kinds the LLM is allowed to rewrite. See the module docstring.
+EDITABLE_KINDS = frozenset({"summary", "bullet", "project_description"})
+
+# Sections that are never eligible for editing, matched case-insensitively.
+# Mirrors ``app.validation.validator._UNEDITABLE_SECTIONS``; enforced here so
+# these blocks are never sent to an LLM at all, and re-checked there as a
+# safety net.
+UNEDITABLE_SECTIONS = frozenset({"education", "certifications", "certification"})
+
+
+@dataclass
+class PipelineDeps:
+    """Everything ``run_tailoring`` needs from the outside world.
+
+    Passed as one object so tests can swap in fakes for all of it, and so
+    adding a dependency later doesn't churn the ``run_tailoring`` signature.
+    ``storage`` is only consulted when the version's ``json_snapshot`` is
+    empty (see :func:`load_resume_json`).
+    """
+
+    llm: LLMClient
+    embed: EmbeddingClient
+    storage: ResumeStorage
+    workdir: Path
+
+
+class TailoringResult(BaseModel):
+    """The outcome of one tailoring run.
+
+    ``pdf_bytes`` is ``None`` when compilation failed or was skipped;
+    ``compile_log`` says which, and carries ``pdflatex``'s output so a
+    failure is diagnosable without re-running the pipeline.
+    """
+
+    new_resume_json: ResumeJSON
+    patched_tex: str
+    pdf_bytes: bytes | None
+    change_report: ChangeReport
+    rejected_edits: list[str]
+    compile_log: str = ""
+
+
+def load_resume_json(version: ResumeVersion, storage: ResumeStorage) -> ResumeJSON:
+    """Bridge a stored ``ResumeVersion`` to the in-memory ``ResumeJSON``.
+
+    A version carries two representations of its content: ``json_snapshot``
+    (the structured model, as written by whichever flow created the version)
+    and ``tex_storage_key`` (the raw ``.tex`` bytes, always present and
+    always byte-for-byte what the user uploaded). The snapshot is preferred
+    when populated, because it preserves any per-block state the model
+    carries that re-parsing cannot reconstruct -- notably ``locked``.
+
+    Today's upload/restore paths (``app.resumes.service``) still write
+    ``json_snapshot={}``, so the fallback is the live path: read the
+    ``.tex`` from storage and run it through the Task 6/7 parser +
+    converter. That yields a ``ResumeJSON`` whose ``raw_tex`` is the
+    original source and whose blocks carry spans into it -- exactly what
+    ``reassemble`` needs.
+    """
+    snapshot = version.json_snapshot or {}
+    if snapshot:
+        return ResumeJSON.model_validate(snapshot)
+    raw_tex = storage.load(version.tex_storage_key).decode("utf-8")
+    return to_resume_json(parse_tex(raw_tex), raw_tex)
+
+
+def _ordered_sections(resume: ResumeJSON, ranked_names: list[str]):
+    """``resume.sections``, most JD-relevant first (unranked sections last)."""
+    priority = {name: i for i, name in enumerate(ranked_names)}
+    fallback = len(priority)
+    return sorted(resume.sections, key=lambda s: priority.get(s.name, fallback))
+
+
+def _is_eligible(section_name: str, block, locked_block_ids: set[str]) -> bool:
+    if section_name.strip().lower() in UNEDITABLE_SECTIONS:
+        return False
+    if block.kind not in EDITABLE_KINDS:
+        return False
+    return not (block.locked or block.id in locked_block_ids)
+
+
+def _apply_edits(resume: ResumeJSON, edits: dict[str, str]) -> ResumeJSON:
+    """A copy of ``resume`` with each named block's ``text`` replaced.
+
+    Spans are left pointing at ``raw_tex`` as-is: this candidate exists to
+    be handed to ``validate_resume``, which compares text and structure
+    only. The authoritative patched document comes from ``reassemble``,
+    which splices into the *original* model's spans.
+    """
+    candidate = resume.model_copy(deep=True)
+    for section in candidate.sections:
+        for block in section.blocks:
+            if block.id in edits:
+                block.text = edits[block.id]
+    return candidate
+
+
+def run_tailoring(
+    resume_version: ResumeVersion,
+    jd_text: str,
+    intensity: str,
+    locked_block_ids: set[str],
+    deps: PipelineDeps,
+) -> TailoringResult:
+    """Tailor ``resume_version``'s resume against ``jd_text``.
+
+    Sequence: load the resume -> analyze the JD -> rank sections (ordering
+    only) -> per eligible block, LLM edit + per-edit validation -> whole
+    resume validation -> reassemble -> compile -> change report. See the
+    module docstring for the failure policy at each stage.
+    """
+    original = load_resume_json(resume_version, deps.storage)
+    jd = analyze_jd(jd_text, deps.llm)
+    ranked = rank_sections(original, jd, deps.embed)
+
+    staged: dict[str, str] = {}
+    accepted: list[BlockEditResult] = []
+    rejected_edits: list[str] = []
+
+    for section in _ordered_sections(original, [r.section_name for r in ranked]):
+        for block in section.blocks:
+            if not _is_eligible(section.name, block, locked_block_ids):
+                continue
+            try:
+                result = edit_block(block, jd, intensity, deps.llm)
+            except BlockEditError as exc:
+                rejected_edits.append(f"{block.id}: LLM edit failed: {exc}")
+                continue
+
+            verdict = validate_edit(block, result)
+            if not verdict.passed:
+                rejected_edits.append(f"{block.id}: {'; '.join(verdict.violations)}")
+                continue
+            if result.updated_text == block.text:
+                # The LLM chose not to change anything; nothing to stage and
+                # nothing to report.
+                continue
+
+            staged[block.id] = result.updated_text
+            accepted.append(result)
+
+    candidate = _apply_edits(original, staged)
+    resume_verdict = validate_resume(original, candidate)
+    if not resume_verdict.passed:
+        # Not attributable to any one block -- discard the whole run's edits.
+        return TailoringResult(
+            new_resume_json=original,
+            patched_tex=original.raw_tex,
+            pdf_bytes=None,
+            change_report=[],
+            rejected_edits=[
+                "resume-level validation failed: " + "; ".join(resume_verdict.violations)
+            ],
+            compile_log="skipped: resume-level validation failed, no edits applied",
+        )
+
+    patched_tex = reassemble(original, staged)
+    compiled = compile_tex(patched_tex, deps.workdir)
+
+    return TailoringResult(
+        # Re-derived from the patched source rather than returned as the
+        # plain-text `candidate`, so the returned model keeps the invariant
+        # every other consumer relies on: `block.text` is a raw slice of
+        # `raw_tex` at `block.latex_span`.
+        new_resume_json=to_resume_json(parse_tex(patched_tex), patched_tex),
+        patched_tex=patched_tex,
+        pdf_bytes=compiled.pdf_bytes,
+        change_report=build_change_report(accepted),
+        rejected_edits=rejected_edits,
+        compile_log=compiled.log,
+    )
