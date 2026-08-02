@@ -225,7 +225,14 @@ def tailor_resume(
             deps = PipelineDeps(llm=llm, embed=embed, storage=storage, workdir=Path(workdir))
 
             result = run_tailoring(
-                source_version, raw_jd_text, resolved_intensity.value, locked_ids, deps
+                source_version,
+                raw_jd_text,
+                resolved_intensity.value,
+                locked_ids,
+                deps,
+                company=company,
+                recruiter_name=recruiter_name,
+                hiring_manager_name=hiring_manager_name,
             )
 
             new_version = create_version_from_pipeline_result(
@@ -243,6 +250,28 @@ def tailor_resume(
                     "rejected_edits": result.rejected_edits,
                 },
             )
+
+            # ATS/quality/LinkedIn are only produced when compilation
+            # succeeded (see `run_tailoring`'s docstring) -- each is
+            # persisted only if the pipeline actually produced it, so a run
+            # with a failed/skipped compile simply has no such Report row
+            # (the download route 404s on those, same as a nonexistent
+            # run/artifact).
+            if result.ats_report is not None:
+                save_report(
+                    db, run.id, ReportKind.ATS, result.ats_report.model_dump(mode="json")
+                )
+            if result.quality_report is not None:
+                save_report(
+                    db,
+                    run.id,
+                    ReportKind.QUALITY,
+                    result.quality_report.model_dump(mode="json"),
+                )
+            if result.linkedin_message is not None:
+                save_report(
+                    db, run.id, ReportKind.LINKEDIN, {"message": result.linkedin_message}
+                )
 
             run.status = TailoringRunStatus.COMPLETE
             run.output_version_id = new_version.id

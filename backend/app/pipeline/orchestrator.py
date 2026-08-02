@@ -46,6 +46,7 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
+from app.ats.report import ATSReport, generate_ats_report
 from app.db.models import ResumeVersion
 from app.diffing.diff_engine import ChangeReport, build_change_report
 from app.embeddings.client import EmbeddingClient
@@ -53,9 +54,11 @@ from app.latex.compiler import compile_tex
 from app.latex.json_model import ResumeJSON, to_resume_json
 from app.latex.parser import parse_tex
 from app.latex.reassembler import reassemble
+from app.linkedin.message import LinkedInMessageError, generate_linkedin_message
 from app.llm.block_editor import BlockEditError, BlockEditResult, edit_block
 from app.llm.client import LLMClient
 from app.jd.analyzer import analyze_jd
+from app.quality.analyzer import QualityReport, analyze_quality
 from app.ranking.section_ranker import rank_sections
 from app.resumes.storage import ResumeStorage
 from app.validation.validator import validate_edit, validate_resume
@@ -102,6 +105,9 @@ class TailoringResult(BaseModel):
     change_report: ChangeReport
     rejected_edits: list[str]
     compile_log: str = ""
+    ats_report: ATSReport | None = None
+    quality_report: QualityReport | None = None
+    linkedin_message: str | None = None
 
 
 def load_resume_json(version: ResumeVersion, storage: ResumeStorage) -> ResumeJSON:
@@ -194,6 +200,9 @@ def run_tailoring(
     intensity: str,
     locked_block_ids: set[str],
     deps: PipelineDeps,
+    company: str | None = None,
+    recruiter_name: str | None = None,
+    hiring_manager_name: str | None = None,
 ) -> TailoringResult:
     """Tailor ``resume_version``'s resume against ``jd_text``.
 
@@ -201,6 +210,24 @@ def run_tailoring(
     only) -> per eligible block, LLM edit + per-edit validation -> whole
     resume validation -> reassemble -> compile -> change report. See the
     module docstring for the failure policy at each stage.
+
+    ``company``/``recruiter_name``/``hiring_manager_name`` are optional and
+    only used to personalize the bonus LinkedIn outreach message (Task 21);
+    they have no effect on the tailored resume itself. ``recruiter_name`` is
+    preferred when both a recruiter and a hiring manager name are given,
+    since ``generate_linkedin_message`` only accepts a single name to
+    address the message to.
+
+    ``ats_report``/``quality_report``/``linkedin_message`` on the returned
+    ``TailoringResult`` are only populated when compilation actually
+    succeeds (``compiled.success``) -- they analyze/describe the tailored
+    resume, so there is nothing meaningful to report against a resume that
+    never got a compiled artifact. The LinkedIn message is a best-effort
+    bonus feature (see ``app.linkedin.message`` module docstring): if
+    ``generate_linkedin_message`` raises ``LinkedInMessageError`` after
+    exhausting its own retry/fallback logic, that failure is swallowed here
+    and ``linkedin_message`` is left ``None`` rather than failing the whole
+    tailoring run over a non-critical feature.
     """
     original = load_resume_json(resume_version, deps.storage)
     jd = analyze_jd(jd_text, deps.llm)
@@ -258,6 +285,27 @@ def run_tailoring(
     new_resume_json = to_resume_json(parse_tex(patched_tex), patched_tex)
     _restore_locked_flags(original, new_resume_json)
 
+    ats_report: ATSReport | None = None
+    quality_report: QualityReport | None = None
+    linkedin_message: str | None = None
+    if compiled.success:
+        ats_report = generate_ats_report(new_resume_json, jd)
+        quality_report = analyze_quality(new_resume_json)
+        try:
+            linkedin_message = generate_linkedin_message(
+                new_resume_json,
+                jd,
+                company,
+                recruiter_name or hiring_manager_name,
+                deps.llm,
+            )
+        except LinkedInMessageError:
+            # Best-effort bonus feature -- see the docstring above. A run
+            # that produced a perfectly good tailored resume should not be
+            # turned into a failure just because the recruiter outreach
+            # message couldn't be generated.
+            linkedin_message = None
+
     return TailoringResult(
         new_resume_json=new_resume_json,
         patched_tex=patched_tex,
@@ -265,4 +313,7 @@ def run_tailoring(
         change_report=build_change_report(accepted),
         rejected_edits=rejected_edits,
         compile_log=compiled.log,
+        ats_report=ats_report,
+        quality_report=quality_report,
+        linkedin_message=linkedin_message,
     )
