@@ -218,12 +218,14 @@ def run_tailoring(
     since ``generate_linkedin_message`` only accepts a single name to
     address the message to.
 
-    ``ats_report``/``quality_report``/``linkedin_message`` on the returned
-    ``TailoringResult`` are only populated when compilation actually
-    succeeds (``compiled.success``) -- they analyze/describe the tailored
-    resume, so there is nothing meaningful to report against a resume that
-    never got a compiled artifact. The LinkedIn message is a best-effort
-    bonus feature (see ``app.linkedin.message`` module docstring): if
+    ``ats_report``/``quality_report`` are pure heuristics over
+    ``new_resume_json``/``jd`` -- they need no compiled PDF at all, so they
+    are generated unconditionally once the pipeline reaches this point,
+    regardless of ``compiled.success``. ``linkedin_message`` is gated on
+    ``compiled.success`` instead: it costs a real LLM call, and only makes
+    sense to spend on a run that actually produced a usable resume. The
+    LinkedIn message is also a best-effort bonus feature (see
+    ``app.linkedin.message`` module docstring): if
     ``generate_linkedin_message`` raises ``LinkedInMessageError`` after
     exhausting its own retry/fallback logic, that failure is swallowed here
     and ``linkedin_message`` is left ``None`` rather than failing the whole
@@ -285,12 +287,10 @@ def run_tailoring(
     new_resume_json = to_resume_json(parse_tex(patched_tex), patched_tex)
     _restore_locked_flags(original, new_resume_json)
 
-    ats_report: ATSReport | None = None
-    quality_report: QualityReport | None = None
+    ats_report = generate_ats_report(new_resume_json, jd)
+    quality_report = analyze_quality(new_resume_json)
     linkedin_message: str | None = None
     if compiled.success:
-        ats_report = generate_ats_report(new_resume_json, jd)
-        quality_report = analyze_quality(new_resume_json)
         try:
             linkedin_message = generate_linkedin_message(
                 new_resume_json,

@@ -4,6 +4,9 @@ from io import BytesIO
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
+from botocore.exceptions import ClientError
+
 from app.resumes.storage import LocalStorage, S3Storage
 
 
@@ -41,3 +44,34 @@ def test_s3_storage_load_calls_get_object_and_reads_body() -> None:
 
     client.get_object.assert_called_once_with(Bucket="my-bucket", Key="user1/resume1/v1.tex")
     assert result == content
+
+
+def test_s3_storage_load_raises_file_not_found_for_missing_key() -> None:
+    """A missing S3 key must surface as ``FileNotFoundError`` -- the same
+    exception ``LocalStorage.load`` raises for a missing file -- so callers
+    like ``app.reports.routes.download_artifact`` (which catches
+    ``(FileNotFoundError, OSError)`` to turn a missing artifact into a clean
+    404) behave consistently regardless of which storage backend is
+    configured. Without this normalization, ``botocore.exceptions.ClientError``
+    doesn't derive from ``OSError`` and would surface as an unhandled 500."""
+    client = MagicMock()
+    client.get_object.side_effect = ClientError(
+        {"Error": {"Code": "NoSuchKey", "Message": "not found"}}, "GetObject"
+    )
+    storage = S3Storage(bucket="my-bucket", client=client)
+
+    with pytest.raises(FileNotFoundError):
+        storage.load("user1/resume1/v1.tex")
+
+
+def test_s3_storage_load_reraises_other_client_errors() -> None:
+    """A non-"not found" ``ClientError`` (e.g. access denied) must not be
+    swallowed into a false 404 -- only a missing-key error is normalized."""
+    client = MagicMock()
+    client.get_object.side_effect = ClientError(
+        {"Error": {"Code": "AccessDenied", "Message": "denied"}}, "GetObject"
+    )
+    storage = S3Storage(bucket="my-bucket", client=client)
+
+    with pytest.raises(ClientError):
+        storage.load("user1/resume1/v1.tex")

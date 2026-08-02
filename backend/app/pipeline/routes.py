@@ -251,12 +251,14 @@ def tailor_resume(
                 },
             )
 
-            # ATS/quality/LinkedIn are only produced when compilation
-            # succeeded (see `run_tailoring`'s docstring) -- each is
-            # persisted only if the pipeline actually produced it, so a run
-            # with a failed/skipped compile simply has no such Report row
-            # (the download route 404s on those, same as a nonexistent
-            # run/artifact).
+            # ATS/quality are pure heuristics over the tailored resume and
+            # are produced regardless of compile success; LinkedIn is only
+            # produced when compilation succeeded (see `run_tailoring`'s
+            # docstring). Each is persisted only if the pipeline actually
+            # produced it, so a run whose compile failed/was skipped simply
+            # has no `linkedin` Report row (the download route 404s on that,
+            # same as a nonexistent run/artifact) but still gets its
+            # ats/quality reports.
             if result.ats_report is not None:
                 save_report(
                     db, run.id, ReportKind.ATS, result.ats_report.model_dump(mode="json")

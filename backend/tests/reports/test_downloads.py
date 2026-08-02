@@ -9,14 +9,16 @@ real and produces a genuinely completed run to download from, rather than
 hand-constructing DB rows that might not match what the real pipeline
 writes.
 
-The ``pdf`` artifact can only exist when ``pdflatex`` actually compiled the
+Only the ``pdf`` artifact requires ``pdflatex`` to have actually compiled the
 tailored resume -- like every other PDF-dependent assertion in this project
 (see ``tests/pipeline/test_orchestrator.py``'s
 ``test_run_tailoring_end_to_end_produces_a_pdf``), the full six-artifact
 test is marked ``requires_latex`` and is skipped by the project's standard
 ``pytest -m "not requires_latex"`` invocation in environments without a TeX
-distribution on PATH. The other tests here (ownership, unknown artifact,
-the five non-PDF artifacts) do not depend on a real compile and always run.
+distribution on PATH. ``ats_report``/``quality_report`` are pure heuristics
+over ``new_resume_json`` and no longer depend on a successful compile (Fix
+Round 1), and ``diff_report`` never did, so each of those three has its own
+dedicated test below that runs in the normal (non-``requires_latex``) suite.
 """
 
 from __future__ import annotations
@@ -289,13 +291,79 @@ def test_download_tex_artifact_available_without_latex(client: TestClient) -> No
     assert len(response.content) > 0
 
 
-def test_download_pdf_missing_when_compile_unavailable(client: TestClient) -> None:
-    """Without a TeX distribution on PATH, ``compile_tex`` degrades to
-    ``pdf_bytes=None`` and no PDF is ever stored -- the download route must
-    404, not 500, for that artifact."""
+def test_download_pdf_missing_when_compile_unavailable(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When ``compile_tex`` fails/is skipped, ``pdf_bytes`` is ``None`` and
+    no PDF is ever stored -- the download route must 404, not 500, for that
+    artifact.
+
+    The failure is forced explicitly by monkeypatching
+    ``app.pipeline.orchestrator.compile_tex`` to always return a failed
+    ``CompileResult``, rather than relying on this sandbox happening to lack
+    a ``pdflatex`` binary on PATH -- that made the test's polarity backwards:
+    it would fail on a machine with a real, working TeX install (e.g. the
+    project's own Docker image), since the compile would then succeed and a
+    PDF would actually be stored, making the expected-404 assertion false.
+    """
+    from app.latex.compiler import CompileResult
+    from app.pipeline import orchestrator
+
+    def fake_compile_tex(tex: str, workdir):
+        return CompileResult(success=False, pdf_bytes=None, log="forced failure for test")
+
+    monkeypatch.setattr(orchestrator, "compile_tex", fake_compile_tex)
+
     token = _signup_and_get_token(client)
     headers = {"Authorization": f"Bearer {token}"}
     run_id = _upload_and_tailor(client, headers)
 
     response = client.get(f"/runs/{run_id}/download/pdf", headers=headers)
     assert response.status_code == 404
+
+
+def test_download_diff_report_without_latex(client: TestClient) -> None:
+    """``diff_report`` is saved unconditionally by ``tailor_resume``
+    regardless of compile outcome, so it must download with 200 even in this
+    environment, which has no TeX distribution on PATH."""
+    token = _signup_and_get_token(client)
+    headers = {"Authorization": f"Bearer {token}"}
+    run_id = _upload_and_tailor(client, headers)
+
+    response = client.get(f"/runs/{run_id}/download/diff_report", headers=headers)
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"].startswith("application/json")
+    payload = response.json()
+    assert "change_report" in payload
+
+
+def test_download_ats_report_without_latex(client: TestClient) -> None:
+    """``ats_report`` is a pure heuristic over ``new_resume_json``/``jd`` and
+    no longer gated on ``compiled.success`` (Fix Round 1), so it must
+    download with 200 even without a TeX distribution on PATH."""
+    token = _signup_and_get_token(client)
+    headers = {"Authorization": f"Bearer {token}"}
+    run_id = _upload_and_tailor(client, headers)
+
+    response = client.get(f"/runs/{run_id}/download/ats_report", headers=headers)
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"].startswith("application/json")
+    payload = response.json()
+    assert "score" in payload
+    assert "keyword_coverage" in payload
+
+
+def test_download_quality_report_without_latex(client: TestClient) -> None:
+    """``quality_report`` is a pure heuristic over ``new_resume_json`` and
+    no longer gated on ``compiled.success`` (Fix Round 1), so it must
+    download with 200 even without a TeX distribution on PATH."""
+    token = _signup_and_get_token(client)
+    headers = {"Authorization": f"Bearer {token}"}
+    run_id = _upload_and_tailor(client, headers)
+
+    response = client.get(f"/runs/{run_id}/download/quality_report", headers=headers)
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"].startswith("application/json")
+    payload = response.json()
+    assert "overall_score" in payload
+    assert "findings" in payload

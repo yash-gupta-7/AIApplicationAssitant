@@ -65,7 +65,25 @@ class S3Storage:
         return key
 
     def load(self, key: str) -> bytes:
-        response = self.client.get_object(Bucket=self.bucket, Key=key)
+        """Return the raw bytes stored under ``key``.
+
+        Raises ``FileNotFoundError`` for a missing key, normalizing
+        ``botocore``'s ``ClientError``/``NoSuchKey`` into the same exception
+        ``LocalStorage.load`` raises for a missing file (``FileNotFoundError``
+        is a subclass of ``OSError``), so callers -- e.g. the artifact
+        download route in ``app.reports.routes`` -- can catch one exception
+        type and get a consistent "not found" contract regardless of which
+        storage backend is configured.
+        """
+        from botocore.exceptions import ClientError
+
+        try:
+            response = self.client.get_object(Bucket=self.bucket, Key=key)
+        except ClientError as exc:
+            error_code = exc.response.get("Error", {}).get("Code", "")
+            if error_code in ("NoSuchKey", "404"):
+                raise FileNotFoundError(key) from exc
+            raise
         return response["Body"].read()
 
 
