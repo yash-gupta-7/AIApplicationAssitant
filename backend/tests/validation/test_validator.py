@@ -190,6 +190,93 @@ def test_validate_edit_rejects_mismatched_original_text() -> None:
     assert any("different block" in v for v in validation.violations)
 
 
+# --- Fix Round 2: decimal / thousands-separator fragmentation -----------
+
+
+def test_validate_edit_accepts_unchanged_decimal_number() -> None:
+    original = make_block("Cut latency by 2.5 seconds.")
+    result = make_result(original, "Cut latency by 2.5 seconds.")
+
+    validation = validate_edit(original, result)
+
+    assert validation.passed is True, validation.violations
+
+
+def test_validate_edit_accepts_unchanged_thousands_separator_number() -> None:
+    original = make_block("Supported 1,200 clients.")
+    result = make_result(original, "Supported 1,200 clients.")
+
+    validation = validate_edit(original, result)
+
+    assert validation.passed is True, validation.violations
+
+
+def test_validate_edit_accepts_unchanged_multiple_decimal_numbers() -> None:
+    original = make_block("Improved NPS from 4.5 to 4.9.")
+    result = make_result(original, "Improved NPS from 4.5 to 4.9.")
+
+    validation = validate_edit(original, result)
+
+    assert validation.passed is True, validation.violations
+
+
+def test_validate_edit_still_rejects_number_reused_for_new_claim_after_decimal_fix() -> None:
+    """Re-confirm Round 1 finding 4 (number-reuse-with-new-claim) still
+    correctly rejects after masking numbers for the clause split."""
+    original = make_block("Reduced p95 latency by 40% via caching.")
+    result = make_result(
+        original,
+        "Reduced p95 latency by 40% and cut infrastructure cost by 40%.",
+    )
+
+    validation = validate_edit(original, result)
+
+    assert validation.passed is False
+    assert any("40" in v and "new claim" in v for v in validation.violations)
+
+
+# --- Fix Round 2: unchanged text echoing original LaTeX markup ----------
+
+
+def test_validate_edit_accepts_unchanged_text_with_latex_markup() -> None:
+    original = make_block("Built \\textbf{Python} services.")
+    result = make_result(original, "Built \\textbf{Python} services.")
+
+    validation = validate_edit(original, result)
+
+    assert validation.passed is True, validation.violations
+
+
+# --- Fix Round 2: symmetric hyphen/apostrophe rewording ------------------
+
+
+def test_validate_edit_accepts_rehyphenated_original_phrase() -> None:
+    original = make_block("Built dashboards enabling real time analytics.")
+    result = make_result(original, "Built dashboards enabling real-time analytics.")
+
+    validation = validate_edit(original, result)
+
+    assert validation.passed is True, validation.violations
+
+
+def test_validate_edit_accepts_rehyphenated_cross_functional_phrase() -> None:
+    original = make_block("Led a cross functional initiative.")
+    result = make_result(original, "Led a cross-functional initiative.")
+
+    validation = validate_edit(original, result)
+
+    assert validation.passed is True, validation.violations
+
+
+def test_validate_edit_accepts_possessive_rewording_of_original_phrase() -> None:
+    original = make_block("Increased company revenue significantly.")
+    result = make_result(original, "Increased company's revenue significantly.")
+
+    validation = validate_edit(original, result)
+
+    assert validation.passed is True, validation.violations
+
+
 # --- validate_resume -----------------------------------------------------
 
 

@@ -18,6 +18,16 @@ Two entry points:
   mutated contact information, and any edit at all to
   Education/Certifications.
 
+Known limitation (documented, not fixed): this module does not detect
+fabricated seniority/tenure/founding claims composed entirely of common
+vocabulary words such as "senior", "staff", "founded", "promoted", or
+"mentored" -- those words are treated as safe-to-substitute common
+English (``_STOPWORDS``) rather than claims requiring traceability.
+Only proper nouns, technology terms, and numeric magnitudes are
+currently traced back to the original text. Closing this gap would
+need a separate "loaded claim words" list distinct from ordinary
+stopwords; deferred to avoid reintroducing over-rejection.
+
 Escaping contract (important)
 -----------------------------
 Per Task 15, ``BlockEditResult.updated_text`` is *plain* text while
@@ -87,7 +97,19 @@ _NUMBER = re.compile(r"\d[\d,.]*")
 # accompanies: sentence punctuation plus the coordinating conjunctions an
 # LLM uses to bolt a second claim onto a sentence that already has one
 # ("...by 40% and cut infrastructure cost by 40%.").
+#
+# This must NEVER be applied directly to raw text before numbers are
+# tokenized: `.` and `,` are also decimal points and thousands
+# separators ("2.5", "1,200"), so splitting on them first would fragment
+# a single number into two clauses before `_numbers()` ever sees it as
+# one token ("2.5" -> "2" + "5", neither of which is the licensed
+# number). `_number_contexts` guards against this by masking every
+# number token (via `_numbers`'s own regex) into a punctuation-free
+# placeholder *before* splitting, then unmasking each clause back to
+# real text -- so clause-splitting only ever sees the punctuation that
+# separates whole numbers, never punctuation inside one.
 _CLAUSE_SPLIT = re.compile(r"[.!?;,]+|\band\b|\bbut\b", re.IGNORECASE)
+_NUMBER_PLACEHOLDER = re.compile(r"\x00(\d+)\x00")
 
 # Words that may legitimately appear in a rewrite even when absent from
 # the original: articles, prepositions, auxiliaries, and the ordinary
@@ -302,10 +324,63 @@ def _numbers(text: str) -> set[str]:
     return {n.replace(",", "").rstrip(".") for n in _NUMBER.findall(text)}
 
 
+def _mask_numbers(text: str) -> tuple[str, list[str]]:
+    """Replace every number token with a punctuation-free placeholder so
+    `_CLAUSE_SPLIT` cannot mistake a decimal point or thousands separator
+    for a clause boundary. Returns ``(masked_text, tokens)`` where
+    ``tokens[i]`` is the original (un-normalized) text of placeholder
+    ``i``, for `_unmask_numbers` to restore later."""
+    tokens: list[str] = []
+
+    def replace(match: re.Match[str]) -> str:
+        tokens.append(match.group(0))
+        return f"\x00{len(tokens) - 1}\x00"
+
+    return _NUMBER.sub(replace, text), tokens
+
+
+def _unmask_numbers(text: str, tokens: list[str]) -> str:
+    """Undo `_mask_numbers`, restoring each placeholder to its original
+    number text within a single (already clause-split) fragment."""
+    return _NUMBER_PLACEHOLDER.sub(lambda m: tokens[int(m.group(1))], text)
+
+
 def _vocabulary(text: str) -> set[str]:
     """Everything the original is allowed to license, case-folded and
     singularized (both the raw and the hyphen-split forms)."""
     return {_singular(w.lower()) for w in _words(text)}
+
+
+# Grammatical remnants left over when an apostrophe-joined word is split on
+# `'` (e.g. "company's" -> "company", "s"): these carry no claim content of
+# their own, so a split part matching one of these is always allowed rather
+# than requiring it to trace back to the original vocabulary.
+_CONTRACTION_FRAGMENTS = frozenset({"s", "d", "t", "ll", "re", "ve", "m"})
+
+
+def _hyphen_reword_allowed(token: str, allowed_words: set[str]) -> bool:
+    """True if a multi-word ``token`` (e.g. "real-time", "company's") is a
+    re-hyphenation/re-punctuation of words that already individually trace
+    back to the original, even though the joined form itself does not.
+
+    ``_vocabulary`` already expands the *original* side across hyphens and
+    apostrophes so a hyphenated original licenses its unhyphenated parts
+    ("cross-functional" in the original licenses a "cross functional"
+    rewrite). Without the mirror-image expansion here, the reverse rewrite
+    -- re-hyphenating words that were already separate in the original,
+    e.g. "real time" -> "real-time", "company revenue" -> "company's
+    revenue" -- reads as a brand-new, untraceable compound term and is
+    falsely rejected.
+    """
+    parts = [p for p in re.split(r"[-/']", token) if p]
+    if len(parts) < 2:
+        return False
+    return all(
+        _singular(part) in allowed_words
+        or _singular(part) in _STOPWORDS
+        or part in _CONTRACTION_FRAGMENTS
+        for part in parts
+    )
 
 
 def _claims(text: str) -> list[tuple[str, str]]:
@@ -345,7 +420,9 @@ def _number_contexts(text: str) -> dict[str, list[set[str]]]:
     though "40" by itself is a licensed digit.
     """
     contexts: dict[str, list[set[str]]] = {}
-    for clause in _CLAUSE_SPLIT.split(text):
+    masked_text, tokens = _mask_numbers(text)
+    for masked_clause in _CLAUSE_SPLIT.split(masked_text):
+        clause = _unmask_numbers(masked_clause, tokens)
         numbers_here = _numbers(clause)
         if not numbers_here:
             continue
@@ -375,6 +452,18 @@ def validate_edit(original: TextBlock, result: BlockEditResult) -> ValidationRes
         )
         return ValidationResult(passed=False, violations=violations)
 
+    if result.updated_text == original.text:
+        # Byte-for-byte unchanged: by definition there is no new claim to
+        # check, no matter what markup the text contains. This matters
+        # because `original.text` may still carry real LaTeX (`\textbf{...}`,
+        # `$...$` -- unescape_latex only reverses escapes, it does not strip
+        # commands) and an LLM asked to lightly edit a block may plausibly
+        # echo that markup back verbatim; running claim-detection on it would
+        # misread the echoed `\textbf`/`$` as a fabricated term. Skipping
+        # straight to "no violation" here also covers the locked-block case
+        # identically to the raw-compare branch below.
+        return ValidationResult(passed=True, violations=[])
+
     if original.locked or result.locked:
         # Locked blocks must come back byte-for-byte identical. Compared
         # RAW, not normalized: normalizing would make a locked
@@ -399,11 +488,14 @@ def validate_edit(original: TextBlock, result: BlockEditResult) -> ValidationRes
 
     seen: set[str] = set()
     for kind, token in _claims(updated_plain):
-        if token.lower() in seen:
+        lowered = token.lower()
+        if lowered in seen:
             continue
-        if _singular(token.lower()) in allowed_words:
+        if _singular(lowered) in allowed_words:
             continue
-        seen.add(token.lower())
+        if _hyphen_reword_allowed(lowered, allowed_words):
+            continue
+        seen.add(lowered)
         violations.append(
             f"Fabricated {kind} {token!r} in block {original.id!r}: not present in the original text."
         )
