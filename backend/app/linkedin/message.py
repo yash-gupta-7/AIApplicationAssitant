@@ -26,6 +26,15 @@ the pipeline. Instead it applies a conservative, non-fabricating fallback:
   the offending phrase are stripped out entirely rather than shipped --
   see ``_strip_blocked_sentences``. A message with a sentence removed is
   preferable to one that asks for a referral.
+
+If applying those fallbacks leaves fewer than ``_MIN_OUTPUT_WORDS`` words
+(the degenerate case: every sentence in the response contained a blocked
+phrase, so stripping leaves an empty or near-empty string), there is
+nothing left to ship -- returning that silently would look like a
+successful empty/garbage message with no signal to the caller. In that
+case ``generate_linkedin_message`` raises ``LinkedInMessageError`` instead,
+following the same "raise a typed error once retries are exhausted"
+pattern used by ``app.jd.analyzer``/``app.llm.block_editor``.
 """
 
 from __future__ import annotations
@@ -34,11 +43,31 @@ from app.jd.analyzer import JDAnalysis
 from app.latex.json_model import ResumeJSON
 from app.llm.client import LLMClient
 
-__all__ = ["generate_linkedin_message"]
+__all__ = ["generate_linkedin_message", "LinkedInMessageError"]
 
 _MAX_ATTEMPTS = 2
 _MIN_WORDS = 60
 _MAX_WORDS = 120
+
+# Floor applied only to the retry-exhausted fallback path, after stripping
+# blocked-phrase sentences and truncating for length. This is deliberately
+# much lower than ``_MIN_WORDS``: a short-but-real message is an accepted
+# fallback (see module docstring), but a result at or below this floor
+# means the fallbacks left effectively nothing -- that's a failure to
+# surface, not a message to ship.
+_MIN_OUTPUT_WORDS = 10
+
+
+class LinkedInMessageError(Exception):
+    """Raised when, after the retry is exhausted, applying the length/
+    referral-phrase fallbacks leaves fewer than ``_MIN_OUTPUT_WORDS`` words
+    (e.g. every sentence in both LLM responses contained a blocked referral
+    phrase, so ``_strip_blocked_sentences`` strips the message down to
+    nothing). Shipping an empty or near-empty string silently would look
+    like a successful generation with no signal that it effectively
+    failed; raising here lets the caller retry the pipeline or surface an
+    error instead.
+    """
 
 _BLOCKED_PHRASES: tuple[str, ...] = (
     "refer me",
@@ -164,7 +193,9 @@ def generate_linkedin_message(
     referral. If the response fails length or referral-blocklist
     validation, regenerates exactly once. If the retry also fails
     validation, falls back rather than raising (see module docstring for
-    the exact fallback behavior per failure mode).
+    the exact fallback behavior per failure mode) -- unless the fallbacks
+    leave fewer than ``_MIN_OUTPUT_WORDS`` words, in which case
+    ``LinkedInMessageError`` is raised (see that class's docstring).
     """
     user_prompt = _build_user_prompt(resume, jd, company, recruiter_name)
 
@@ -183,4 +214,12 @@ def generate_linkedin_message(
         message = _strip_blocked_sentences(message)
     if _word_count(message) > _MAX_WORDS:
         message = _truncate_to_word_limit(message)
+
+    if _word_count(message) < _MIN_OUTPUT_WORDS:
+        raise LinkedInMessageError(
+            "LLM did not return a usable LinkedIn message after "
+            f"{_MAX_ATTEMPTS} attempts: after stripping blocked referral "
+            "phrases and/or truncating for length, fewer than "
+            f"{_MIN_OUTPUT_WORDS} words remained."
+        )
     return message
