@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from app.config import settings
-
 
 class AnthropicClient:
     """``LLMClient`` implementation backed by the Anthropic Messages API.
@@ -14,11 +12,12 @@ class AnthropicClient:
     unless this class is actually instantiated.
     """
 
-    def __init__(self, model: str = "claude-sonnet-5") -> None:
+    def __init__(self, api_key: str, model: str = "claude-sonnet-5") -> None:
         import anthropic  # local import: optional dependency at runtime only
 
+        self.api_key = api_key
         self._model = model
-        self._client = anthropic.Anthropic(api_key=settings.LLM_API_KEY)
+        self._client = anthropic.Anthropic(api_key=api_key)
 
     def complete(self, system: str, user: str, *, max_tokens: int) -> str:
         response = self._client.messages.create(

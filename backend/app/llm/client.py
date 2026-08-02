@@ -40,10 +40,10 @@ def get_llm_client(settings: "Settings") -> LLMClient:
     if settings.LLM_PROVIDER == "openai":
         from app.llm.openai_client import OpenAIClient
 
-        return OpenAIClient()
+        return OpenAIClient(api_key=settings.LLM_API_KEY)
     if settings.LLM_PROVIDER == "anthropic":
         from app.llm.anthropic_client import AnthropicClient
 
-        return AnthropicClient()
+        return AnthropicClient(api_key=settings.LLM_API_KEY)
 
     raise ValueError(f"Unsupported LLM_PROVIDER: {settings.LLM_PROVIDER!r}")
