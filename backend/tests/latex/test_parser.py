@@ -93,6 +93,41 @@ def test_parse_extracts_experience_bullets(fixture_tex: str) -> None:
     )
 
 
+def test_parse_attaches_args_across_whitespace_multiline_command() -> None:
+    """Jake's-Resume-style templates put whitespace/newlines between a
+    command and its brace-group arguments, e.g.:
+
+        \\resumeSubheading
+          {Acme}{2022}
+          {Engineer}{NY}
+
+    The parser must still attach all four groups as args of the command,
+    not leave them as orphaned top-level siblings."""
+    source = (
+        "\\resumeSubheading\n"
+        "  {Acme}{2022}\n"
+        "  {Engineer}{NY}\n"
+    )
+    tree = parse(tokenize(source))
+
+    commands = [n for n in _iter_nodes(tree) if n.command == "resumeSubheading"]
+    assert len(commands) == 1
+    node = commands[0]
+
+    assert len(node.args) == 4
+    assert [_group_body(source, a) for a in node.args] == [
+        "Acme", "2022", "Engineer", "NY",
+    ]
+
+    # The command node's own span still round-trips exactly, and it should
+    # be the sole top-level child (no orphaned brace groups as siblings).
+    assert _raw(source, node) == source.rstrip("\n")
+    assert len(tree.children) == 2  # the command node, then the trailing newline
+    assert tree.children[0] is node
+
+    _assert_spans_tile(source, tree)
+
+
 def test_parse_spans_round_trip_for_every_node(fixture_tex: str) -> None:
     """Every node's span must slice the source into something the node
     itself reproduces -- this is what the reassembler depends on."""
@@ -158,19 +193,34 @@ def test_tokenize_handles_special_chars() -> None:
 
 
 def _assert_spans_tile(source: str, node) -> None:
-    """A node's own slice must be exactly its parts, in order, with no gaps."""
+    """A node's own slice must be exactly its parts, in order, with no gaps.
+
+    Exception: a command node's args may have whitespace-only gaps between
+    them (the command's own span absorbs skipped whitespace/newlines rather
+    than emitting a node for it -- see the multi-line
+    ``\\resumeSubheading`` attachment in parser.py). Any gap must still be
+    pure whitespace, and parts must never go backwards/overlap, so real
+    content loss or a regression back to strict adjacency both still fail
+    loudly.
+    """
     parts = node.args + node.children
     if not parts:
         return
+    is_command = node.command is not None
     cursor = node.span[0]
-    if node.command is not None:
+    if is_command:
         # Command nodes start with the control sequence itself, then args.
         assert source[cursor] == "\\"
         cursor = parts[0].span[0]
     elif source[cursor : cursor + 1] == "{" and source[node.span[1] - 1] == "}":
         cursor += 1  # group node: skip the opening brace
     for part in parts:
-        assert part.span[0] == cursor, (source[node.span[0] : node.span[1]], part)
+        if is_command:
+            assert part.span[0] >= cursor, (source[node.span[0] : node.span[1]], part)
+            gap = source[cursor : part.span[0]]
+            assert gap.strip() == "", (source[node.span[0] : node.span[1]], part, gap)
+        else:
+            assert part.span[0] == cursor, (source[node.span[0] : node.span[1]], part)
         cursor = part.span[1]
         _assert_spans_tile(source, part)
     trailing = source[cursor : node.span[1]]

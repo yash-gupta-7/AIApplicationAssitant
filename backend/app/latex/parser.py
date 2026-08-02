@@ -131,24 +131,82 @@ def _parse_group(tokens: list[Token], index: int) -> tuple[LatexNode, int]:
     return LatexNode(children=children, span=(start, end)), index
 
 
+_FIXED_SINGLE_ARG_COMMANDS = frozenset({"begin", "end"})
+"""Commands whose argument count is fixed by LaTeX itself rather than by
+whatever macro the resume author wrote. ``\\begin``/``\\end`` always take
+exactly one mandatory argument (the environment name); the environment body
+that follows -- typically starting with its own ``{...}`` group, e.g.
+``\\begin{center}\n  {\\LARGE ...}`` -- must never be mistaken for a second
+argument just because it happens to be separated from the command only by
+whitespace. Ordinary macros have no such universal fixed arity, so this
+carve-out is intentionally narrow.
+"""
+
+
 def _parse_command(tokens: list[Token], index: int) -> tuple[LatexNode, int]:
-    """Parse a command and any brace groups directly attached to it."""
+    """Parse a command and any brace groups attached to it.
+
+    A brace group is taken as an argument if it follows the command
+    immediately, or after only whitespace-only tokens (spaces, newlines --
+    the multi-line ``\\resumeSubheading\n  {A}{B}`` style common in resume
+    templates). Anything else in between -- actual text, a comment, an
+    optional ``[..]`` argument -- ends the argument list, so a command can
+    never swallow unrelated source. Skipped whitespace tokens are absorbed
+    into the command node's own span rather than left as orphaned
+    top-level siblings, so sibling spans stay contiguous.
+
+    ``\\begin``/``\\end`` are one exception: they only ever accept their
+    single immediately-adjacent argument (see ``_FIXED_SINGLE_ARG_COMMANDS``),
+    never a further whitespace-separated group, since what follows is the
+    environment body, not another argument.
+
+    Control symbols (``\\&``, ``\\%``, ``\\_``, ``\\$``, ...) are another:
+    they are escaped literal characters, not macros, and never take
+    arguments at all in real LaTeX. Without this carve-out, a control
+    symbol followed by unrelated whitespace and then some brace group
+    elsewhere in the document (e.g. ``\\& {inner}``) would wrongly swallow
+    that group as an "argument". Whitespace-gap matching is therefore
+    restricted to control *words* -- alphabetic command names, optionally
+    starred (``\\section*``) -- which is what resume macros like
+    ``\\resumeSubheading`` actually are.
+    """
     token = tokens[index]
     start = token.offset
     end = start + len(token.value)
     index += 1
+    is_control_word = bool(token.name) and token.name[0].isalpha()
+    allow_whitespace_gap = (
+        is_control_word and token.name not in _FIXED_SINGLE_ARG_COMMANDS
+    )
 
     args: list[LatexNode] = []
-    # Only groups *immediately* adjacent are taken as arguments. Anything in
-    # between -- whitespace, a newline, an optional [..] argument -- ends the
-    # argument list, so a command can never swallow unrelated source and
-    # spans stay contiguous with their siblings.
-    while index < len(tokens) and tokens[index].type == "brace_open":
+    while True:
+        lookahead = index
+        if allow_whitespace_gap:
+            while lookahead < len(tokens) and _is_whitespace_only(tokens[lookahead]):
+                lookahead += 1
+        if lookahead >= len(tokens) or tokens[lookahead].type != "brace_open":
+            break
+        index = lookahead
         arg, index = _parse_group(tokens, index)
         args.append(arg)
         end = arg.span[1]
 
     return LatexNode(command=token.name, args=args, span=(start, end)), index
+
+
+def _is_whitespace_only(token: Token) -> bool:
+    """True for newline tokens and text tokens containing only whitespace.
+
+    Comment tokens and text tokens with real content (including a bare
+    ``[`` that starts an optional argument) are never whitespace-only, so
+    they correctly stop the lookahead in :func:`_parse_command`.
+    """
+    if token.type == "newline":
+        return True
+    if token.type == "text":
+        return token.value.strip() == ""
+    return False
 
 
 def _text_node(token: Token) -> LatexNode:
