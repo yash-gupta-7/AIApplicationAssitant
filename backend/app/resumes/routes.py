@@ -1,15 +1,24 @@
-"""Resume upload HTTP routes."""
+"""Resume upload, listing, version history, and restore HTTP routes."""
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, File, Form, UploadFile, status
+from datetime import datetime
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.auth.deps import get_current_user
 from app.db.models import User
 from app.db.session import get_db
-from app.resumes.service import create_master_resume
+from app.resumes.service import (
+    MasterResumeNotFoundError,
+    ResumeVersionNotFoundError,
+    create_master_resume,
+    list_master_resumes,
+    list_versions,
+    restore_version,
+)
 from app.resumes.storage import ResumeStorage, get_storage
 
 router = APIRouter(prefix="/resumes", tags=["resumes"])
@@ -17,6 +26,30 @@ router = APIRouter(prefix="/resumes", tags=["resumes"])
 
 class UploadResumeResponse(BaseModel):
     """Response body after successfully uploading a master resume."""
+
+    master_resume_id: str
+    version: int
+
+
+class MasterResumeResponse(BaseModel):
+    """Summary of a master resume for listing."""
+
+    id: str
+    name: str
+    created_at: datetime
+
+
+class ResumeVersionResponse(BaseModel):
+    """Summary of a single resume version."""
+
+    id: str
+    version_number: int
+    parent_version_id: str | None
+    created_at: datetime
+
+
+class RestoreVersionResponse(BaseModel):
+    """Response body after restoring a previous version."""
 
     master_resume_id: str
     version: int
@@ -36,4 +69,69 @@ def upload_resume(
     version = create_master_resume(db, storage, user, name, tex_bytes)
     return UploadResumeResponse(
         master_resume_id=version.master_resume_id, version=version.version_number
+    )
+
+
+@router.get("", response_model=list[MasterResumeResponse])
+def get_master_resumes(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> list[MasterResumeResponse]:
+    """List all master resumes belonging to the current user."""
+    resumes = list_master_resumes(db, user)
+    return [
+        MasterResumeResponse(id=r.id, name=r.name, created_at=r.created_at) for r in resumes
+    ]
+
+
+@router.get("/{master_resume_id}/versions", response_model=list[ResumeVersionResponse])
+def get_versions(
+    master_resume_id: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> list[ResumeVersionResponse]:
+    """List the version history (ordered) for a master resume owned by the
+    current user. Returns 404 if the master resume does not exist or
+    belongs to someone else."""
+    try:
+        versions = list_versions(db, user, master_resume_id)
+    except MasterResumeNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Master resume not found"
+        ) from exc
+    return [
+        ResumeVersionResponse(
+            id=v.id,
+            version_number=v.version_number,
+            parent_version_id=v.parent_version_id,
+            created_at=v.created_at,
+        )
+        for v in versions
+    ]
+
+
+@router.post(
+    "/{master_resume_id}/versions/{version_id}/restore",
+    response_model=RestoreVersionResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def restore_resume_version(
+    master_resume_id: str,
+    version_id: str,
+    db: Session = Depends(get_db),
+    storage: ResumeStorage = Depends(get_storage),
+    user: User = Depends(get_current_user),
+) -> RestoreVersionResponse:
+    """Restore a previous version by creating a new version with identical
+    content. The master resume and existing versions are never mutated.
+    Returns 404 if the master resume or version does not exist, or the
+    master resume belongs to someone else."""
+    try:
+        new_version = restore_version(db, storage, user, master_resume_id, version_id)
+    except (MasterResumeNotFoundError, ResumeVersionNotFoundError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Resume version not found"
+        ) from exc
+    return RestoreVersionResponse(
+        master_resume_id=new_version.master_resume_id, version=new_version.version_number
     )
