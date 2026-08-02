@@ -32,7 +32,7 @@ from app.db.models import (
     User,
 )
 from app.db.session import get_db
-from app.embeddings.client import EmbeddingClient, OpenAIEmbeddingClient
+from app.embeddings.client import EmbeddingClient, EmbeddingClientError, OpenAIEmbeddingClient
 from app.jd.extractors import JDExtractionError, extract_text
 from app.llm.client import LLMClient, get_llm_client
 from app.pipeline.orchestrator import PipelineDeps, run_tailoring
@@ -73,8 +73,27 @@ def get_llm_client_dependency() -> LLMClient:
 def get_embedding_client_dependency() -> EmbeddingClient:
     """Construct the real, provider-backed ``EmbeddingClient`` for production
     use. See ``get_llm_client_dependency`` for why this is its own function.
+
+    ``OpenAIEmbeddingClient`` is the only ``EmbeddingClient`` implementation
+    that exists today -- there is no embeddings-provider factory analogous to
+    ``get_llm_client`` (Task 12) elsewhere in the codebase. Under
+    ``LLM_PROVIDER=anthropic`` this endpoint therefore has no working
+    embedding provider at all: ``OpenAIEmbeddingClient.__init__`` raises
+    ``EmbeddingClientError``. Since this raise happens during FastAPI
+    dependency resolution, it fires before auth/ownership checks run, so
+    every call to this endpoint under an Anthropic configuration fails here.
+    Turning that into a clear 503 (below) is a stopgap, not a fix -- building
+    a real multi-provider embeddings factory is out of scope for this task
+    and left for whichever future task adds Anthropic-side embeddings
+    support (or a non-embedding-based ranking path).
     """
-    return OpenAIEmbeddingClient()
+    try:
+        return OpenAIEmbeddingClient()
+    except EmbeddingClientError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Embeddings are not configured for the current LLM provider.",
+        ) from exc
 
 
 def save_report(db: Session, tailoring_run_id: str, kind: ReportKind, payload: dict) -> Report:
@@ -201,34 +220,41 @@ def tailor_resume(
     db.commit()
     db.refresh(run)
 
-    deps = PipelineDeps(
-        llm=llm, embed=embed, storage=storage, workdir=Path(tempfile.mkdtemp())
-    )
-
     try:
-        result = run_tailoring(source_version, raw_jd_text, intensity, locked_ids, deps)
+        with tempfile.TemporaryDirectory() as workdir:
+            deps = PipelineDeps(llm=llm, embed=embed, storage=storage, workdir=Path(workdir))
+
+            result = run_tailoring(
+                source_version, raw_jd_text, resolved_intensity.value, locked_ids, deps
+            )
+
+            new_version = create_version_from_pipeline_result(
+                db, storage, user, source_version, result
+            )
+
+            save_report(
+                db,
+                run.id,
+                ReportKind.DIFF,
+                {
+                    "change_report": [
+                        entry.model_dump(mode="json") for entry in result.change_report
+                    ],
+                    "rejected_edits": result.rejected_edits,
+                },
+            )
+
+            run.status = TailoringRunStatus.COMPLETE
+            run.output_version_id = new_version.id
+            db.commit()
     except Exception:
+        # Covers failures both in the pipeline itself (``run_tailoring``) and
+        # in the subsequent persistence step (``create_version_from_pipeline_result``,
+        # the status/report writes) -- either way the run must not be left
+        # stuck in RUNNING forever for a client polling ``GET /runs/{run_id}``.
         run.status = TailoringRunStatus.FAILED
         db.commit()
         raise
-
-    new_version = create_version_from_pipeline_result(
-        db, storage, user, source_version, result
-    )
-
-    run.status = TailoringRunStatus.COMPLETE
-    run.output_version_id = new_version.id
-    db.commit()
-
-    save_report(
-        db,
-        run.id,
-        ReportKind.DIFF,
-        {
-            "change_report": [entry.model_dump(mode="json") for entry in result.change_report],
-            "rejected_edits": result.rejected_edits,
-        },
-    )
 
     return TailorResumeResponse(run_id=run.id)
 

@@ -26,6 +26,7 @@ from sqlalchemy.pool import StaticPool
 from app.db.models import ResumeVersion
 from app.db.session import Base, get_db
 from app.embeddings.client import EmbeddingClient
+from app.latex.json_model import ResumeJSON
 from app.llm.client import LLMClient
 from app.main import app
 from app.pipeline.routes import get_embedding_client_dependency, get_llm_client_dependency
@@ -194,9 +195,13 @@ def test_tailor_endpoint_creates_run_and_new_version(
         assert new_version.parent_version_id == version_id
         # The json_snapshot placeholder gap is closed: this version's
         # snapshot is populated (not `{}`) so a later tailoring run can
-        # take the fast path in `load_resume_json`.
+        # take the fast path in `load_resume_json`. Validate it structurally
+        # (not just "truthy") -- it must parse as a real ResumeJSON with at
+        # least one section, not just some non-empty-but-meaningless dict.
         assert new_version.json_snapshot
         assert new_version.json_snapshot != {}
+        parsed_snapshot = ResumeJSON.model_validate(new_version.json_snapshot)
+        assert len(parsed_snapshot.sections) > 0
     finally:
         db.close()
 
@@ -233,6 +238,50 @@ def test_tailor_endpoint_requires_ownership(client: TestClient) -> None:
 
     run_response = client.get("/runs/some-run-id", headers=other_headers)
     assert run_response.status_code == 404
+
+
+def test_get_run_requires_ownership_for_real_run(client: TestClient) -> None:
+    """A real, completed run belonging to one user must 404 for a different
+    user -- proving the ownership join in `GET /runs/{run_id}` actually
+    filters (not just that a nonexistent id 404s, which every implementation
+    -- including one with no ownership filter at all -- would pass)."""
+    owner_token = _signup_and_get_token(client, email="run-owner@example.com")
+    other_token = _signup_and_get_token(client, email="run-other@example.com")
+    owner_headers = {"Authorization": f"Bearer {owner_token}"}
+    other_headers = {"Authorization": f"Bearer {other_token}"}
+
+    upload_response = client.post(
+        "/resumes",
+        headers=owner_headers,
+        data={"name": "Owner Resume"},
+        files={
+            "file": ("sample_resume.tex", FIXTURE_PATH.read_bytes(), "application/x-tex")
+        },
+    )
+    assert upload_response.status_code == 201
+    master_resume_id = upload_response.json()["master_resume_id"]
+    versions_response = client.get(
+        f"/resumes/{master_resume_id}/versions", headers=owner_headers
+    )
+    version_id = versions_response.json()[0]["id"]
+
+    tailor_response = client.post(
+        f"/resumes/{version_id}/tailor",
+        headers=owner_headers,
+        data={"jd_text": JD_TEXT, "intensity": "balanced", "locked_block_ids": ""},
+    )
+    assert tailor_response.status_code == 201, tailor_response.text
+    run_id = tailor_response.json()["run_id"]
+
+    # Confirm the owner themself can see the (real, completed) run.
+    owner_run_response = client.get(f"/runs/{run_id}", headers=owner_headers)
+    assert owner_run_response.status_code == 200
+    assert owner_run_response.json()["status"] == "complete"
+
+    # A different user must get 404 for that same real run_id, never the
+    # actual status/new_version_id/change_report payload.
+    other_run_response = client.get(f"/runs/{run_id}", headers=other_headers)
+    assert other_run_response.status_code == 404
 
 
 def test_tailor_endpoint_requires_jd_text_or_file(client: TestClient) -> None:
