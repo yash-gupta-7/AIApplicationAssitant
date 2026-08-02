@@ -4,10 +4,15 @@ Two entry points:
 
 * :func:`validate_edit` compares one ``TextBlock`` against the
   ``BlockEditResult`` an LLM produced for it and rejects the edit if the
-  new text introduces any *claim* -- a proper noun, a number/metric, or a
-  recognizable skill/technology term -- that cannot be traced back to the
-  original block. This is an allowlist, not a blocklist: only material
-  already present in the original may appear in the rewrite.
+  new text introduces any *claim* -- a proper noun, a skill/technology
+  term, a spelled-out or numeric magnitude, or any other word -- that
+  cannot be traced back to the original block. This is an allowlist, not a
+  blocklist: only material already present in the original may appear in
+  the rewrite. The only words exempt from that requirement are ordinary
+  English connectors and the common resume verbs an LLM swaps in when
+  rephrasing (``_STOPWORDS``); everything else -- however it is
+  capitalized, however common the underlying technology -- must trace back
+  to the original text.
 * :func:`validate_resume` compares the whole resume before/after and
   rejects removed sections, removed blocks, excessive length loss,
   mutated contact information, and any edit at all to
@@ -20,15 +25,24 @@ Per Task 15, ``BlockEditResult.updated_text`` is *plain* text while
 source (``40\\%``, ``\\textbf{Python}``, ``user\\_id``, ``$O(n^2)$``).
 Comparing the two sides token-by-token without normalizing would
 manufacture false fabrication reports (``\\%`` vs ``%``) and could hide
-real ones. Both sides therefore go through :func:`_normalize`, which
+real ones -- so the two sides are normalized *differently*:
 
-1. runs ``app.latex.reassembler.unescape_latex`` to turn ``\\%``/``\\&``/
-   ``\\_``/``\\$``/... back into their literal glyphs (a no-op on the
-   already-plain edited side), and
-2. strips LaTeX control words (``\\textbf``, ``\\hfill``, ``\\log``) and
-   turns braces/math delimiters into whitespace, so ``\\textbf{Python}``
-   contributes the word ``Python`` rather than the words ``textbf`` and
-   ``Python``.
+* :func:`_normalize_original` runs ``app.latex.reassembler.unescape_latex``
+  to turn ``\\%``/``\\&``/``\\_``/``\\$``/... back into their literal
+  glyphs, then strips LaTeX control words (``\\textbf``, ``\\hfill``,
+  ``\\log``) and turns braces/math delimiters into whitespace, so
+  ``\\textbf{Python}`` contributes the word ``Python`` rather than the
+  words ``textbf`` and ``Python``. Only ``original.text`` ever goes
+  through this: it is the only side that can legitimately contain LaTeX
+  markup.
+* :func:`_normalize_updated` does **not** strip LaTeX control words --
+  ``updated_text`` is already plain prose per Task 15's contract, so a
+  stray backslash in it is not markup to discard. Deleting it *and the
+  word after it* (as a LaTeX-command stripper would) can erase a
+  fabricated token before the claim-checker ever sees it (``"...and
+  \\Kubernetes."`` -> ``"...and  ."``), turning a real fabrication into a
+  false negative. A literal backslash on this side is replaced with a
+  space instead, never consuming what follows.
 
 Only after that is the claim surface extracted from either side.
 """
@@ -60,7 +74,8 @@ MIN_WORD_COUNT_RATIO = 0.90
 # re-checked here as a safety net. Matched case-insensitively.
 _UNEDITABLE_SECTIONS = frozenset({"education", "certifications", "certification"})
 
-# LaTeX control words: `\textbf`, `\section*`, `\\`.
+# LaTeX control words: `\textbf`, `\section*`, `\\`. Only ever applied to
+# `original.text` -- see the module docstring's escaping contract.
 _LATEX_COMMAND = re.compile(r"\\(?:[a-zA-Z]+\*?|.)")
 # Leftover LaTeX syntax that should read as a word boundary, not a letter.
 _LATEX_SYNTAX = re.compile(r"[{}$&~^]")
@@ -68,12 +83,21 @@ _LATEX_SYNTAX = re.compile(r"[{}$&~^]")
 _WORD = re.compile(r"[A-Za-z][A-Za-z0-9+#./'-]*")
 # 40, 40%, 2.5, 1,200, 2M -- a magnitude claim in any of its spellings.
 _NUMBER = re.compile(r"\d[\d,.]*")
+# Clause boundaries for binding a number to the specific claim it
+# accompanies: sentence punctuation plus the coordinating conjunctions an
+# LLM uses to bolt a second claim onto a sentence that already has one
+# ("...by 40% and cut infrastructure cost by 40%.").
+_CLAUSE_SPLIT = re.compile(r"[.!?;,]+|\band\b|\bbut\b", re.IGNORECASE)
 
 # Words that may legitimately appear in a rewrite even when absent from
 # the original: articles, prepositions, auxiliaries, and the ordinary
-# resume verbs an LLM swaps in when rephrasing. Capitalized occurrences of
-# these (e.g. a sentence-initial "Led") are not proper nouns and must not
-# be treated as fabricated claims.
+# resume verbs an LLM swaps in when rephrasing. This is the *only* gate on
+# claim detection below -- there is no separate capitalization or
+# curated-tech-list gate. A word not on this list must trace back to the
+# original regardless of case, so "supabase", "pinecone", "ios", "forty",
+# and "millions" are all caught precisely because none of them are here,
+# while a sentence-initial resume verb like "Streamlined" passes because
+# its lowercase, un-conjugated form is.
 _STOPWORDS = frozenset(
     """
 a an the and or but nor so yet for of to in on at by with from into onto over under
@@ -104,14 +128,100 @@ feature features customer customers user users client clients stakeholder stakeh
 company companies business process processes pipeline pipelines application applications
 year years month months day days week weeks time times people person
 end to end cross functional first second third
+streamline streamlines streamlined streamlining
+orchestrate orchestrates orchestrated orchestrating
+accelerate accelerates accelerated accelerating
+execute executes executed executing
+revamp revamps revamped revamping
+overhaul overhauls overhauled overhauling
+transform transforms transformed transforming
+establish establishes established establishing
+initiate initiates initiated initiating
+pioneer pioneers pioneered pioneering
+formulate formulates formulated formulating
+administer administers administered administering
+facilitate facilitates facilitated facilitating
+negotiate negotiates negotiated negotiating
+resolve resolves resolved resolving
+author authors authored authoring
+produce produces produced producing
+generate generates generated generating
+expand expands expanded expanding
+consolidate consolidates consolidated consolidating
+standardize standardizes standardized standardizing
+modernize modernizes modernized modernizing
+refactor refactors refactored refactoring
+restructure restructures restructured restructuring
+upgrade upgrades upgraded upgrading
+deploy deploys deployed deploying
+configure configures configured configuring
+integrate integrates integrated integrating
+curate curates curated curating
+evaluate evaluates evaluated evaluating
+assess assesses assessed assessing
+audit audits audited auditing
+review reviews reviewed reviewing
+train trains trained training
+coach coaches coached coaching
+hire hires hired hiring
+onboard onboards onboarded onboarding
+present presents presented presenting
+publish publishes published publishing
+research researches researched researching
+analyze analyzes analyzed analyzing
+test tests tested testing
+debug debugs debugged debugging
+fix fixes fixed fixing
+patch patches patched patching
+monitor monitors monitored monitoring
+track tracks tracked tracking
+measure measures measured measuring
+plan plans planned planning
+prioritize prioritizes prioritized prioritizing
+forecast forecasts forecasted forecasting
+budget budgets budgeted budgeting
+communicate communicates communicated communicating
+liaise liaises liaised liaising
+consult consults consulted consulting
+advise advises advised advising
+guide guides guided guiding
+direct directs directed directing
+head heads headed heading
+found founds founded founding
+pilot pilots piloted piloting
+prototype prototypes prototyped prototyping
+validate validates validated validating
+verify verifies verified verifying
+secure secures secured securing
+achieve achieves achieved achieving
+exceed exceeds exceeded exceeding
+boost boosts boosted boosting
+elevate elevates elevated elevating
+enhance enhances enhanced enhancing
+strengthen strengthens strengthened strengthening
+bolster bolsters bolstered bolstering
+simplify simplifies simplified simplifying
+unify unifies unified unifying
+centralize centralizes centralized centralizing
+staff staffs staffed staffing
+recruit recruits recruited recruiting
+retain retains retained retaining
+cultivate cultivates cultivated cultivating
+foster fosters fostered fostering
+champion champions championed championing
+advocate advocates advocated advocating
+promote promotes promoted promoting
+allocate allocates allocated allocating
+forge forges forged forging
 """.split()
 )
 
-# Recognizable skill/technology terms. A term from this list appearing in
-# the rewrite but not in the original is fabrication even when it is not
-# capitalized in the edit (e.g. "kubernetes"). The list is deliberately
-# short and high-signal; uncapitalized terms outside it are covered by the
-# proper-noun rule instead.
+# Recognizable skill/technology terms. Purely a *label*: a word already
+# has to fail the stopword check (above) to be considered a claim at all,
+# so this list only decides whether that claim is reported as
+# "technology" (higher-signal) or a generic "term" -- it is never the
+# thing that lets a lowercase fabrication like "supabase" or "pinecone"
+# slip through.
 _TECH_TERMS = frozenset(
     """
 python java javascript typescript golang rust ruby php scala kotlin swift perl
@@ -131,22 +241,43 @@ scrum kanban agile devops mlops sre ci/cd
 )
 
 
-def _normalize(text: str) -> str:
-    """LaTeX-shaped or plain text -> plain, command-free prose.
-
-    Safe to apply to either side of a comparison: on already-plain text
-    (``BlockEditResult.updated_text``) every step is a no-op.
-    """
+def _normalize_original(text: str) -> str:
+    """LaTeX-shaped ``original.text`` -> plain, command-free prose."""
     plain = unescape_latex(text)
     plain = _LATEX_COMMAND.sub(" ", plain)
     return _LATEX_SYNTAX.sub(" ", plain)
 
 
+def _normalize_updated(text: str) -> str:
+    """Already-plain ``result.updated_text`` -> prose, without deleting
+    anything. See the module docstring's escaping contract for why this
+    must not run the LaTeX-command stripper that :func:`_normalize_original`
+    uses: doing so could delete a fabricated word that happens to follow a
+    stray backslash in the LLM's output.
+    """
+    plain = unescape_latex(text)
+    return plain.replace("\\", " ")
+
+
+_SIBILANT_STEM = re.compile(r"(?:[sxz]|ch|sh)$")
+
+
 def _singular(word: str) -> str:
-    """Crude de-pluralization so "engineer" matches "engineers"."""
-    for suffix in ("ies", "es", "s"):
-        if len(word) > len(suffix) + 2 and word.endswith(suffix):
-            return word[: -len(suffix)] + ("y" if suffix == "ies" else "")
+    """Crude de-pluralization so "engineers" matches "engineer".
+
+    Only drops "-es" when the stem before it ends in a sibilant (s/x/z/ch/sh)
+    -- "boxes" -> "box", "watches" -> "watch" -- since that is the only case
+    English actually appends "-es" rather than plain "-s". Without that
+    guard, "sales" incorrectly stripped to "sal" (its true singular is
+    "sale", which only loses the trailing "s"), producing a false
+    fabrication report for a truthful "sale" -> "Sales" rewording.
+    """
+    if len(word) > 4 and word.endswith("ies"):
+        return word[:-3] + "y"
+    if len(word) > 3 and word.endswith("es") and _SIBILANT_STEM.search(word[:-2]):
+        return word[:-2]
+    if len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
+        return word[:-1]
     return word
 
 
@@ -178,38 +309,85 @@ def _vocabulary(text: str) -> set[str]:
 
 
 def _claims(text: str) -> list[tuple[str, str]]:
-    """The claim surface of ``text``: ``(kind, token)`` pairs that assert
-    something factual -- proper nouns, skill/tech terms, and numbers."""
+    """The non-numeric claim surface of ``text``: ``(kind, token)`` pairs
+    for every word that is not a stopword -- i.e. every word that asserts
+    something specific enough that it must trace back to the original.
+    Capitalization and ``_TECH_TERMS`` membership only pick the label
+    (``"technology"`` / ``"proper noun"`` / ``"term"``); they do not gate
+    whether a word is considered a claim at all, so lowercase fabrications
+    ("supabase", "ios", "forty", "millions") are caught exactly like
+    capitalized ones.
+    """
     claims: list[tuple[str, str]] = []
     for word in _word_tokens(text):
         lowered = word.lower()
+        if _singular(lowered) in _STOPWORDS:
+            continue
         if lowered in _TECH_TERMS:
             claims.append(("technology", word))
-        elif word[0].isupper() and _singular(lowered) not in _STOPWORDS:
+        elif word[0].isupper():
             claims.append(("proper noun", word))
-    claims.extend(("number", n) for n in sorted(_numbers(text)))
+        else:
+            claims.append(("term", word))
     return claims
+
+
+def _number_contexts(text: str) -> dict[str, list[set[str]]]:
+    """Map each magnitude token to the list of content-word sets it shares
+    a clause with, one set per occurrence.
+
+    This binds a number to the specific claim it accompanies instead of
+    treating numbers as an unordered bag: a licensed number reused for a
+    brand-new claim ("Reduced p95 latency by 40% via caching." -> "...by
+    40% and cut infrastructure cost by 40%.") has its second occurrence's
+    context ({"infrastructure", "cost"}) share nothing with any clause the
+    original ever paired that number with, so it is still flagged even
+    though "40" by itself is a licensed digit.
+    """
+    contexts: dict[str, list[set[str]]] = {}
+    for clause in _CLAUSE_SPLIT.split(text):
+        numbers_here = _numbers(clause)
+        if not numbers_here:
+            continue
+        content = {
+            singular
+            for w in _words(clause)
+            if (singular := _singular(w.lower())) not in _STOPWORDS
+        }
+        for number in numbers_here:
+            contexts.setdefault(number, []).append(content)
+    return contexts
 
 
 def validate_edit(original: TextBlock, result: BlockEditResult) -> ValidationResult:
     """Reject ``result`` if it fabricates anything absent from ``original``.
 
     ``original.text`` is LaTeX-shaped and ``result.updated_text`` is plain
-    (Task 15's contract), so both are run through :func:`_normalize` first
-    -- otherwise ``40\\%`` vs ``40%`` or ``\\textbf{Python}`` vs ``Python``
-    would read as fabrication.
+    (Task 15's contract), so the two sides are normalized differently --
+    see the module docstring's escaping contract.
     """
     violations: list[str] = []
 
-    original_plain = _normalize(original.text)
-    updated_plain = _normalize(result.updated_text)
+    if result.original_text != original.text:
+        violations.append(
+            f"BlockEditResult.original_text for block {original.id!r} does not match the "
+            "source block's text; this result appears to belong to a different block."
+        )
+        return ValidationResult(passed=False, violations=violations)
 
     if original.locked or result.locked:
-        if updated_plain.split() != original_plain.split():
+        # Locked blocks must come back byte-for-byte identical. Compared
+        # RAW, not normalized: normalizing would make a locked
+        # `\textbf{X}` read as equal to a plain `X` "update" that in fact
+        # silently dropped the formatting.
+        if result.updated_text != original.text:
             violations.append(
                 f"Locked block {original.id!r} was modified; locked blocks must be returned verbatim."
             )
         return ValidationResult(passed=not violations, violations=violations)
+
+    original_plain = _normalize_original(original.text)
+    updated_plain = _normalize_updated(result.updated_text)
 
     if not updated_plain.strip():
         violations.append(f"Block {original.id!r} was emptied by the edit.")
@@ -217,27 +395,45 @@ def validate_edit(original: TextBlock, result: BlockEditResult) -> ValidationRes
 
     allowed_words = _vocabulary(original_plain)
     allowed_numbers = _numbers(original_plain)
+    original_number_contexts = _number_contexts(original_plain)
 
     seen: set[str] = set()
     for kind, token in _claims(updated_plain):
         if token.lower() in seen:
             continue
-        if kind == "number":
-            if token in allowed_numbers:
-                continue
-        elif _singular(token.lower()) in allowed_words:
+        if _singular(token.lower()) in allowed_words:
             continue
         seen.add(token.lower())
         violations.append(
             f"Fabricated {kind} {token!r} in block {original.id!r}: not present in the original text."
         )
 
+    for number, occurrences in _number_contexts(updated_plain).items():
+        if number not in allowed_numbers:
+            violations.append(
+                f"Fabricated number {number!r} in block {original.id!r}: not present in the original text."
+            )
+            continue
+        original_occurrences = original_number_contexts.get(number, [])
+        for occurrence in occurrences:
+            if not occurrence:
+                # No specific content words around this occurrence to bind
+                # it to (e.g. "a 5-engineer team") -- digit membership,
+                # already confirmed above, is all there is to check.
+                continue
+            if not any(occurrence & licensed for licensed in original_occurrences):
+                violations.append(
+                    f"Number {number!r} in block {original.id!r} is attached to a new claim "
+                    f"({sorted(occurrence)!r}) not found with that number in the original text."
+                )
+                break
+
     return ValidationResult(passed=not violations, violations=violations)
 
 
 def _word_count(resume: ResumeJSON) -> int:
     return sum(
-        len(_normalize(block.text).split())
+        len(_normalize_original(block.text).split())
         for section in resume.sections
         for block in section.blocks
     )

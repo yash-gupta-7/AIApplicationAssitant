@@ -77,6 +77,119 @@ def test_validate_edit_accepts_truthful_rewording() -> None:
     assert validation.violations == []
 
 
+# --- Fix Round 1: LaTeX-normalizer false negative ------------------------
+
+
+def test_validate_edit_rejects_fabrication_hidden_by_stray_backslash() -> None:
+    """A LaTeX-command stripper applied to the *updated* (plain) side would
+    consume the backslash and the whole following word, deleting the
+    fabricated token before the claim-checker ever saw it."""
+    original = make_block("Built services in Python.")
+    result = make_result(original, "Built services in Python and \\Kubernetes.")
+
+    validation = validate_edit(original, result)
+
+    assert validation.passed is False
+    assert any("Kubernetes" in v for v in validation.violations)
+
+
+# --- Fix Round 1: capitalization-gated detection -------------------------
+
+
+def test_validate_edit_rejects_lowercase_technology_fabrication() -> None:
+    original = make_block("Built a recommendation service using postgres.")
+    result = make_result(original, "Built a recommendation service using supabase and pinecone.")
+
+    validation = validate_edit(original, result)
+
+    assert validation.passed is False
+    assert any("supabase" in v for v in validation.violations)
+    assert any("pinecone" in v for v in validation.violations)
+
+
+def test_validate_edit_rejects_lowercase_platform_fabrication() -> None:
+    original = make_block("Shipped features for the mobile app.")
+    result = make_result(original, "Shipped features across ios and android apps.")
+
+    validation = validate_edit(original, result)
+
+    assert validation.passed is False
+    assert any("ios" in v for v in validation.violations)
+    assert any("android" in v for v in validation.violations)
+
+
+# --- Fix Round 1: spelled-out / word-form magnitudes ---------------------
+
+
+def test_validate_edit_rejects_spelled_out_magnitude_fabrication() -> None:
+    original = make_block("Improved checkout conversion for enterprise customers.")
+    result = make_result(original, "Improved checkout, increasing conversion by forty percent.")
+
+    validation = validate_edit(original, result)
+
+    assert validation.passed is False
+    assert any("forty" in v for v in validation.violations)
+
+
+# --- Fix Round 1: number reused with a new, unlicensed claim -------------
+
+
+def test_validate_edit_rejects_number_reused_for_new_claim() -> None:
+    original = make_block("Reduced p95 latency by 40% via caching.")
+    result = make_result(
+        original,
+        "Reduced p95 latency by 40% and cut infrastructure cost by 40%.",
+    )
+
+    validation = validate_edit(original, result)
+
+    assert validation.passed is False
+    assert any("40" in v and "new claim" in v for v in validation.violations)
+
+
+# --- Fix Round 1: -es over-stripping («sales» vs «sale») -----------------
+
+
+def test_validate_edit_accepts_singular_to_plural_reword_without_over_stripping() -> None:
+    original = make_block("Analyzed sale data.")
+    result = make_result(original, "Analyzed Sales data.")
+
+    validation = validate_edit(original, result)
+
+    assert validation.passed is True, validation.violations
+
+
+# --- Fix Round 1: locked-block comparison must be raw, not normalized ----
+
+
+def test_validate_edit_rejects_locked_block_latex_stripped_to_plain() -> None:
+    original = make_block("\\textbf{X}", locked=True)
+    result = make_result(original, "X")
+
+    validation = validate_edit(original, result)
+
+    assert validation.passed is False
+    assert any("Locked block" in v for v in validation.violations)
+
+
+# --- Fix Round 1: mismatched BlockEditResult.original_text ---------------
+
+
+def test_validate_edit_rejects_mismatched_original_text() -> None:
+    original = make_block("Built backend services in Python.")
+    mismatched = BlockEditResult(
+        original_text="A completely different block's text.",
+        updated_text="Built backend services in Python.",
+        reason="Aligned wording with the job description.",
+        locked=False,
+    )
+
+    validation = validate_edit(original, mismatched)
+
+    assert validation.passed is False
+    assert any("different block" in v for v in validation.violations)
+
+
 # --- validate_resume -----------------------------------------------------
 
 
