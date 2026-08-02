@@ -15,6 +15,8 @@ from app.latex.json_model import ResumeJSON
 from app.resumes.service import (
     MasterResumeNotFoundError,
     ResumeVersionNotFoundError,
+    VersionCompareResult,
+    compare_versions,
     create_master_resume,
     get_owned_version_json,
     list_master_resumes,
@@ -136,6 +138,36 @@ def get_resume_version_json(
     try:
         return get_owned_version_json(db, storage, user, version_id)
     except ResumeVersionNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Resume version not found"
+        ) from exc
+
+
+@router.get(
+    "/{master_resume_id}/versions/{version_id_1}/compare/{version_id_2}",
+    response_model=VersionCompareResult,
+)
+def compare_resume_versions(
+    master_resume_id: str,
+    version_id_1: str,
+    version_id_2: str,
+    db: Session = Depends(get_db),
+    storage: ResumeStorage = Depends(get_storage),
+    user: User = Depends(get_current_user),
+) -> VersionCompareResult:
+    """Section-by-section word diff between two versions of the same
+    master resume, reusing ``build_word_diff`` (Task 21) over each
+    section's full concatenated text rather than per-block. Sections are
+    matched by name; a section only present on one side is diffed against
+    an empty string, so it appears as an all-insert or all-delete entry
+    instead of being dropped. Returns 404 if the master resume does not
+    exist, belongs to someone else, or either version id is not a version
+    of that master resume."""
+    try:
+        return compare_versions(
+            db, storage, user, master_resume_id, version_id_1, version_id_2
+        )
+    except (MasterResumeNotFoundError, ResumeVersionNotFoundError) as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Resume version not found"
         ) from exc

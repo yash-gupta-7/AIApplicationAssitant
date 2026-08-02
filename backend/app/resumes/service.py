@@ -10,9 +10,11 @@ created by other flows (e.g. tailoring runs) that insert new
 
 from __future__ import annotations
 
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.db.models import MasterResume, ResumeVersion, User
+from app.diffing.diff_engine import DiffToken, build_word_diff
 from app.latex.json_model import ResumeJSON
 from app.pipeline.orchestrator import TailoringResult, load_resume_json
 from app.resumes.storage import ResumeStorage
@@ -148,6 +150,99 @@ def get_owned_version_json(
     """
     version = get_owned_resume_version(db, user, version_id)
     return load_resume_json(version, storage)
+
+
+class SectionDiff(BaseModel):
+    """One section's word-level diff between two resume versions."""
+
+    name: str
+    word_diff: list[DiffToken]
+
+
+class VersionCompareResult(BaseModel):
+    """The full section-by-section diff between two resume versions."""
+
+    sections: list[SectionDiff]
+
+
+def _section_text_by_name(resume: ResumeJSON) -> dict[str, str]:
+    """Map each section's name to its "full section text": every
+    ``TextBlock.text`` in that section, joined in order with a single
+    space. Diffing needs one string per section (not per block), so this
+    is the reusable seam between ``ResumeJSON`` and ``build_word_diff``.
+
+    If two sections in the same document share a name (rare, but the JSON
+    model does not forbid it), their texts are concatenated together under
+    that one name -- matching how ``compare_versions`` below identifies
+    sections purely by name.
+    """
+    texts: dict[str, list[str]] = {}
+    for section in resume.sections:
+        texts.setdefault(section.name, []).append(
+            " ".join(block.text for block in section.blocks)
+        )
+    return {name: " ".join(parts) for name, parts in texts.items()}
+
+
+def compare_versions(
+    db: Session,
+    storage: ResumeStorage,
+    user: User,
+    master_resume_id: str,
+    version_id_1: str,
+    version_id_2: str,
+) -> VersionCompareResult:
+    """Diff two versions of the same master resume, section by section.
+
+    Sections are matched by ``name`` across the two versions. A section
+    present in one version but not the other is diffed against an empty
+    string on the missing side, so it shows up as an all-insert (only in
+    version 2) or all-delete (only in version 1) diff rather than being
+    silently dropped from the response -- the caller can always account
+    for every section name that appears in either version.
+
+    Section order follows version 1's section order, with any section
+    names that only exist in version 2 appended after (in version 2's
+    order), so the response is deterministic regardless of how the two
+    versions diverge.
+
+    Raises ``MasterResumeNotFoundError`` if the master resume does not
+    exist or belongs to a different user, and ``ResumeVersionNotFoundError``
+    if either version id is not a version of that master resume.
+    """
+    master_resume = _get_owned_master_resume(db, user, master_resume_id)
+
+    versions = {
+        v.id: v
+        for v in db.query(ResumeVersion)
+        .filter(
+            ResumeVersion.master_resume_id == master_resume.id,
+            ResumeVersion.id.in_([version_id_1, version_id_2]),
+        )
+        .all()
+    }
+    if version_id_1 not in versions:
+        raise ResumeVersionNotFoundError(version_id_1)
+    if version_id_2 not in versions:
+        raise ResumeVersionNotFoundError(version_id_2)
+
+    resume_1 = load_resume_json(versions[version_id_1], storage)
+    resume_2 = load_resume_json(versions[version_id_2], storage)
+
+    texts_1 = _section_text_by_name(resume_1)
+    texts_2 = _section_text_by_name(resume_2)
+
+    ordered_names = list(texts_1.keys())
+    ordered_names += [name for name in texts_2.keys() if name not in texts_1]
+
+    sections = [
+        SectionDiff(
+            name=name,
+            word_diff=build_word_diff(texts_1.get(name, ""), texts_2.get(name, "")),
+        )
+        for name in ordered_names
+    ]
+    return VersionCompareResult(sections=sections)
 
 
 def create_version_from_pipeline_result(
