@@ -52,12 +52,20 @@ class BlockEditResult(BaseModel):
     ``original_text`` is ``block.text`` verbatim (LaTeX-shaped, unmodified).
     ``updated_text`` is plain text -- suitable as ``new_text`` in a future
     ``app.latex.reassembler.reassemble`` call.
+
+    ``block_id`` echoes the source ``TextBlock.id`` so downstream consumers
+    (e.g. ``app.diffing.diff_engine.build_change_report``) can attribute an
+    edit back to its block without needing the original ``TextBlock`` list
+    threaded through separately. Defaults to ``""`` for backward
+    compatibility with call sites/tests that construct a ``BlockEditResult``
+    directly without a block in hand.
     """
 
     original_text: str
     updated_text: str
     reason: str
     locked: bool = False
+    block_id: str = ""
 
 
 class BlockEditError(Exception):
@@ -83,6 +91,7 @@ def edit_block(block: TextBlock, jd: JDAnalysis, intensity: str, llm: LLMClient)
             updated_text=block.text,
             reason=_LOCKED_REASON,
             locked=True,
+            block_id=block.id,
         )
 
     plain_block = block.model_copy(update={"text": unescape_latex(block.text)})
@@ -104,6 +113,7 @@ def edit_block(block: TextBlock, jd: JDAnalysis, intensity: str, llm: LLMClient)
             updated_text=updated_text,
             reason=reason,
             locked=False,
+            block_id=block.id,
         )
 
     raise BlockEditError(
