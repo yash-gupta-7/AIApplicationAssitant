@@ -154,6 +154,42 @@ def test_ingest_file_source_without_file_is_rejected(client: TestClient) -> None
     assert response.status_code == 422
 
 
+def test_ingest_garbage_pdf_upload_returns_422_not_500(client: TestClient) -> None:
+    token = _signup_and_get_token(client)
+
+    response = client.post(
+        "/job-descriptions",
+        headers={"Authorization": f"Bearer {token}"},
+        data={"source_type": "pdf"},
+        files={"file": ("garbage.pdf", b"not a real pdf", "application/pdf")},
+    )
+
+    assert response.status_code == 422, response.text
+    assert "parse" in response.json()["detail"].lower()
+
+
+def test_ingest_corrupt_docx_upload_returns_422_not_500(client: TestClient) -> None:
+    token = _signup_and_get_token(client)
+    content = (FIXTURES / "sample_jd.docx").read_bytes()
+    truncated = content[: len(content) // 3]
+
+    response = client.post(
+        "/job-descriptions",
+        headers={"Authorization": f"Bearer {token}"},
+        data={"source_type": "docx"},
+        files={
+            "file": (
+                "corrupt.docx",
+                truncated,
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+
+    assert response.status_code == 422, response.text
+    assert "parse" in response.json()["detail"].lower()
+
+
 def test_ingest_persists_row_in_db_for_the_current_user(
     client: TestClient, session_factory
 ) -> None:

@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from app.auth.deps import get_current_user
 from app.db.models import User
 from app.db.session import get_db
+from app.jd.extractors import JDExtractionError
 from app.jd.service import create_job_description
 
 router = APIRouter(prefix="/job-descriptions", tags=["job-descriptions"])
@@ -58,7 +59,16 @@ def ingest_job_description(
             )
         content = file.file.read()
 
-    job_description = create_job_description(db, user, source_type, content)
+    try:
+        job_description = create_job_description(db, user, source_type, content)
+    except JDExtractionError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=(
+                "Could not parse the uploaded file — it may be corrupted or "
+                "not a valid PDF/DOCX/TXT file."
+            ),
+        ) from exc
 
     return JobDescriptionResponse(
         id=job_description.id,

@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from app.jd.extractors import extract_text
+from app.jd.extractors import JDExtractionError, extract_text
 
 FIXTURES = Path(__file__).parent.parent / "fixtures"
 
@@ -47,3 +47,25 @@ def test_extract_from_pdf_and_docx_and_txt_and_paste() -> None:
 def test_extract_unknown_source_type_raises() -> None:
     with pytest.raises(ValueError):
         extract_text("bogus", "irrelevant")  # type: ignore[arg-type]
+
+
+def test_extract_from_garbage_pdf_raises_jd_extraction_error() -> None:
+    with pytest.raises(JDExtractionError):
+        extract_text("pdf", b"not a real pdf")
+
+
+def test_extract_from_truncated_pdf_raises_jd_extraction_error() -> None:
+    content = (FIXTURES / "sample_jd.pdf").read_bytes()
+    with pytest.raises(JDExtractionError):
+        extract_text("pdf", content[: len(content) // 3])
+
+
+def test_extract_from_garbage_docx_raises_jd_extraction_error() -> None:
+    with pytest.raises(JDExtractionError):
+        extract_text("docx", b"not a real docx")
+
+
+def test_extract_from_truncated_docx_raises_jd_extraction_error() -> None:
+    content = (FIXTURES / "sample_jd.docx").read_bytes()
+    with pytest.raises(JDExtractionError):
+        extract_text("docx", content[: len(content) // 3])

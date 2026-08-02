@@ -10,14 +10,25 @@ and analysis (Task 12's JD analyzer) get clean, but unaltered, text.
 from __future__ import annotations
 
 import io
+import zipfile
 from typing import Literal
 
 from docx import Document
+from docx.opc.exceptions import OpcError
 from pypdf import PdfReader
+from pypdf.errors import PyPdfError
 
 JDSourceType = Literal["paste", "pdf", "docx", "txt"]
 
 _SUPPORTED_SOURCE_TYPES: frozenset[str] = frozenset({"paste", "pdf", "docx", "txt"})
+
+
+class JDExtractionError(Exception):
+    """Raised when the uploaded file's bytes cannot be parsed as the
+    declared ``source_type`` (e.g. corrupt/garbage PDF, DOCX, or TXT
+    content). Callers (the HTTP layer) should map this to a 4xx response
+    rather than letting the underlying parser exception surface as a 500.
+    """
 
 
 def extract_text(source_type: JDSourceType, content: str | bytes) -> str:
@@ -52,16 +63,31 @@ def extract_text(source_type: JDSourceType, content: str | bytes) -> str:
 
 
 def _extract_txt(content: bytes) -> str:
-    return content.decode("utf-8").strip()
+    try:
+        return content.decode("utf-8").strip()
+    except UnicodeDecodeError as exc:
+        raise JDExtractionError(
+            "Could not decode the uploaded TXT file as UTF-8 text."
+        ) from exc
 
 
 def _extract_pdf(content: bytes) -> str:
-    reader = PdfReader(io.BytesIO(content))
-    pages_text = [page.extract_text() or "" for page in reader.pages]
+    try:
+        reader = PdfReader(io.BytesIO(content))
+        pages_text = [page.extract_text() or "" for page in reader.pages]
+    except PyPdfError as exc:
+        raise JDExtractionError(
+            "Could not parse the uploaded file as a valid PDF."
+        ) from exc
     return "\n".join(pages_text).strip()
 
 
 def _extract_docx(content: bytes) -> str:
-    document = Document(io.BytesIO(content))
-    paragraphs = [p.text for p in document.paragraphs]
+    try:
+        document = Document(io.BytesIO(content))
+        paragraphs = [p.text for p in document.paragraphs]
+    except (zipfile.BadZipFile, OpcError, KeyError) as exc:
+        raise JDExtractionError(
+            "Could not parse the uploaded file as a valid DOCX."
+        ) from exc
     return "\n".join(paragraphs).strip()
