@@ -12,6 +12,11 @@ dependencies = [
     "alembic>=1.13,<2.0",
     "python-multipart>=0.0.9",
     "passlib[bcrypt]>=1.7,<2.0",
+    # passlib 1.7.4's bcrypt backend detection is incompatible with
+    # bcrypt>=4.1 (removed `__about__`) and bcrypt 5.x (stricter 72-byte
+    # handling breaks passlib's wrap-bug probe). Pin to the last known-good
+    # 4.0.x release until passlib is updated or replaced.
+    "bcrypt>=4.0,<4.1",
     "pyjwt>=2.8,<3.0",
     "pypdf>=4.2",
     "python-docx>=1.1",
