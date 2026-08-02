@@ -40,9 +40,10 @@ from app.latex.reassembler import unescape_latex
 from app.llm.client import LLMClient
 from app.llm.prompts import build_block_prompt
 
-__all__ = ["BlockEditResult", "edit_block"]
+__all__ = ["BlockEditResult", "BlockEditError", "edit_block"]
 
 _LOCKED_REASON = "Locked by user"
+_MAX_ATTEMPTS = 2
 
 
 class BlockEditResult(BaseModel):
@@ -57,6 +58,13 @@ class BlockEditResult(BaseModel):
     updated_text: str
     reason: str
     locked: bool = False
+
+
+class BlockEditError(Exception):
+    """Raised when the LLM fails to return a parseable block-edit response
+    (strict JSON with ``updated_text``/``reason`` keys) after all retry
+    attempts have been exhausted.
+    """
 
 
 def edit_block(block: TextBlock, jd: JDAnalysis, intensity: str, llm: LLMClient) -> BlockEditResult:
@@ -79,12 +87,26 @@ def edit_block(block: TextBlock, jd: JDAnalysis, intensity: str, llm: LLMClient)
 
     plain_block = block.model_copy(update={"text": unescape_latex(block.text)})
     system, user = build_block_prompt(plain_block, jd, intensity)
-    response = llm.complete(system, user, max_tokens=1024)
-    data = json.loads(response)
 
-    return BlockEditResult(
-        original_text=block.text,
-        updated_text=data["updated_text"],
-        reason=data["reason"],
-        locked=False,
-    )
+    last_error: Exception | None = None
+    for _attempt in range(_MAX_ATTEMPTS):
+        response = llm.complete(system, user, max_tokens=1024)
+        try:
+            data = json.loads(response)
+            updated_text = data["updated_text"]
+            reason = data["reason"]
+        except (json.JSONDecodeError, ValueError, KeyError) as exc:
+            last_error = exc
+            continue
+
+        return BlockEditResult(
+            original_text=block.text,
+            updated_text=updated_text,
+            reason=reason,
+            locked=False,
+        )
+
+    raise BlockEditError(
+        "LLM did not return a valid block-edit JSON response after "
+        f"{_MAX_ATTEMPTS} attempts"
+    ) from last_error

@@ -82,7 +82,7 @@ from __future__ import annotations
 
 from app.latex.json_model import ResumeJSON, TextBlock
 
-__all__ = ["reassemble", "escape_latex", "escape_latex_strict"]
+__all__ = ["reassemble", "escape_latex", "escape_latex_strict", "unescape_latex"]
 
 # Characters that `\x` escapes to a literal glyph in LaTeX.
 _ESCAPABLE = frozenset("&%$#_{}")
@@ -228,8 +228,9 @@ def unescape_latex(text: str) -> str:
     editor -- that needs to turn ``block.text`` (LaTeX-shaped, per
     ``TextBlock``'s invariant) into plain text before handing it to an LLM,
     so that whatever the LLM returns is the plain prose ``reassemble``'s
-    ``new_text`` contract requires. Not exported, and not called anywhere in
-    this module: :func:`reassemble` never needs to unescape anything.
+    ``new_text`` contract requires. Not called anywhere in this module:
+    :func:`reassemble` never needs to unescape anything; its consumer is
+    ``app.llm.block_editor``.
     """
     replacements = [
         ("\\textbackslash{}", "\\"),

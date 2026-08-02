@@ -11,7 +11,10 @@ from __future__ import annotations
 
 from app.jd.analyzer import JDAnalysis
 from app.latex.json_model import TextBlock
-from app.llm.block_editor import BlockEditResult, edit_block
+from app.llm.block_editor import BlockEditError, BlockEditResult, edit_block
+from app.llm.prompts import _BASE_SYSTEM_PROMPT
+
+import pytest
 
 JD = JDAnalysis(
     skills=["Python", "Kubernetes"],
@@ -35,9 +38,13 @@ class FakeLLMClient:
     def __init__(self, responses: list[str]) -> None:
         self._responses = list(responses)
         self.call_count = 0
+        self.captured_system: str | None = None
+        self.captured_user: str | None = None
 
     def complete(self, system: str, user: str, *, max_tokens: int) -> str:
         self.call_count += 1
+        self.captured_system = system
+        self.captured_user = user
         if not self._responses:
             raise AssertionError("FakeLLMClient called more times than responses provided")
         return self._responses.pop(0)
@@ -78,3 +85,49 @@ def test_locked_block_is_never_sent_to_llm() -> None:
     assert result.original_text == block.text
     assert result.updated_text == block.text
     assert result.reason == "Locked by user"
+
+
+def test_llm_prompt_receives_plain_text_not_latex_escapes() -> None:
+    """block.text is LaTeX-escaped (`40\\%`); the prompt the LLM sees must
+    contain the plain form (`40%`) and must not contain the LaTeX escape,
+    since unescape_latex is what stands between raw LaTeX and the LLM.
+    """
+    block = _bullet_block()
+    llm = FakeLLMClient([CANNED_RESPONSE])
+
+    edit_block(block, JD, "balanced", llm)
+
+    assert llm.captured_user is not None
+    assert "40\\%" not in llm.captured_user
+    assert "40%" in llm.captured_user
+
+
+def test_system_prompt_contains_base_no_fabrication_sentence_for_all_intensities() -> None:
+    block = _bullet_block()
+    for intensity in ("conservative", "balanced", "aggressive"):
+        llm = FakeLLMClient([CANNED_RESPONSE])
+        edit_block(block, JD, intensity, llm)
+        assert llm.captured_system is not None
+        assert _BASE_SYSTEM_PROMPT in llm.captured_system
+
+
+def test_edit_block_retries_once_on_malformed_response_then_succeeds() -> None:
+    block = _bullet_block()
+    llm = FakeLLMClient(["not json at all", CANNED_RESPONSE])
+
+    result = edit_block(block, JD, "balanced", llm)
+
+    assert llm.call_count == 2
+    assert result.updated_text == (
+        "Reduced API p95 latency by 40% using Python and Kubernetes."
+    )
+
+
+def test_edit_block_raises_block_edit_error_after_exhausting_retries() -> None:
+    block = _bullet_block()
+    llm = FakeLLMClient(["not json at all", "still not json"])
+
+    with pytest.raises(BlockEditError):
+        edit_block(block, JD, "balanced", llm)
+
+    assert llm.call_count == 2

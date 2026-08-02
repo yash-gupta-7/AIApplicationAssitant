@@ -25,7 +25,9 @@ _BASE_SYSTEM_PROMPT = (
     "You are editing exactly one resume text block. Do not invent facts, "
     "companies, dates, metrics, or skills not present in the original "
     "text. Only rephrase, reorder within the block, or emphasize existing "
-    'content to better match the job description. Return strict JSON: '
+    "content to better match the job description. Return plain prose "
+    'only in "updated_text" -- no LaTeX commands, macros, math mode, or '
+    "markup of any kind. Return strict JSON: "
     '{"updated_text": str, "reason": str}.'
 )
 
@@ -60,8 +62,9 @@ def build_block_prompt(block: TextBlock, jd: JDAnalysis, intensity: str) -> tupl
     prompt's no-fabrication instruction is always present verbatim;
     ``intensity`` only adds guidance on how much rephrasing to do.
     """
-    guidance = _INTENSITY_GUIDANCE.get(intensity, _INTENSITY_GUIDANCE["balanced"])
-    system = f"{_BASE_SYSTEM_PROMPT}\n\nIntensity ({intensity}): {guidance}"
+    resolved_intensity = intensity if intensity in _INTENSITY_GUIDANCE else "balanced"
+    guidance = _INTENSITY_GUIDANCE[resolved_intensity]
+    system = f"{_BASE_SYSTEM_PROMPT}\n\nIntensity ({resolved_intensity}): {guidance}"
 
     user = (
         f"Current text of this resume block (kind: {block.kind}):\n"
