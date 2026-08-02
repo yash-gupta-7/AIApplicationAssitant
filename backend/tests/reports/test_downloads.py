@@ -70,9 +70,11 @@ _LINKEDIN_MESSAGE = (
 
 class FakeLLMClient:
     """Same behavior as ``tests/pipeline/test_routes.py``'s fake: answers
-    the JD analyzer, echoes block-edit requests back unchanged, and returns
-    a canned, valid (60-120 word, no referral-ask) message for the
-    LinkedIn generator's prompt."""
+    the JD analyzer, echoes back the block's unescaped current text as
+    `updated_text` for block-edit requests (not always byte-identical to the
+    original raw LaTeX -- see that fake's docstring for why), and returns a
+    canned, valid (60-120 word, no referral-ask) message for the LinkedIn
+    generator's prompt."""
 
     def complete(self, system: str, user: str, *, max_tokens: int) -> str:
         if "job description analyzer" in system:

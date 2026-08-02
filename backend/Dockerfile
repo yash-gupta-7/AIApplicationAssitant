@@ -17,9 +17,17 @@ WORKDIR /app
 
 COPY pyproject.toml ./
 COPY app ./app
+COPY alembic ./alembic
+COPY alembic.ini ./
+COPY tests ./tests
 
 RUN pip install --no-cache-dir -e ".[dev]"
 
 EXPOSE 8000
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+# Run pending migrations before the API starts serving traffic -- on a cold
+# volume there is no other trigger that would ever create the schema (see
+# Task 27 review). `depends_on: condition: service_healthy` on `db` in
+# docker-compose.yml already guarantees Postgres accepts connections by the
+# time this runs, so no wait-for-it polling is needed here.
+CMD ["sh", "-c", "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"]

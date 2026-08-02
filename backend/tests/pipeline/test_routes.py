@@ -52,9 +52,18 @@ JD_JSON = json.dumps(
 
 class FakeLLMClient:
     """Returns the JD analysis JSON for the analyzer's system prompt, and
-    echoes every block-edit request back unchanged (as a plain-prose,
-    non-fabricating "edit") for every other call -- enough to drive a full
-    pipeline run without needing a canned rewrite per fixture block.
+    for every other call echoes back the block's *unescaped* current text as
+    ``updated_text`` -- enough to drive a full pipeline run without needing a
+    canned rewrite per fixture block.
+
+    Note this is not always a true no-op: `edit_block` shows the LLM
+    `unescape_latex`-ed block text, but this fake returns that unescaped text
+    without re-escaping it, so for blocks whose raw LaTeX contains escapes or
+    control words (`\\%`, `\\&`, `$O(n \\log n)$`) the "edit" is not
+    byte-identical to `block.text` and goes through `validate_edit`'s normal
+    (not byte-identical fast-path) comparison. See
+    `app/validation/validator.py`'s module docstring for the known
+    false-positive risk this can trigger on such blocks.
     """
 
     def complete(self, system: str, user: str, *, max_tokens: int) -> str:

@@ -28,6 +28,19 @@ currently traced back to the original text. Closing this gap would
 need a separate "loaded claim words" list distinct from ordinary
 stopwords; deferred to avoid reintroducing over-rejection.
 
+Known limitation (documented, not fixed): LaTeX commands or math mode
+that survive into an LLM's response verbatim (e.g. a block containing
+``$O(n \\log n)$`` echoed back unchanged) can be falsely flagged as
+fabricated content. ``_normalize_original`` strips LaTeX control words
+(``\\log`` contributes nothing once ``\\textbf``, ``\\log``, etc. are
+removed), but ``_normalize_updated`` deliberately does not -- see the
+"Escaping contract" section below for why removing that asymmetry
+would itself create a worse false negative. The practical effect: a
+literal control word like ``\\log`` that appears in ``updated_text``
+reads as the bare claim word ``log``, which then fails the
+allowlist. This is asymmetric by design per Task 16 and is an
+unresolved, accepted tradeoff, not a bug to fix in this module.
+
 Escaping contract (important)
 -----------------------------
 Per Task 15, ``BlockEditResult.updated_text`` is *plain* text while

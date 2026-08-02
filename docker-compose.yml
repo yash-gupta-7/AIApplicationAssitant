@@ -7,7 +7,7 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg2://resume:resume@db:5432/resume
       STORAGE_BACKEND: local
-      LLM_PROVIDER: anthropic
+      LLM_PROVIDER: ${LLM_PROVIDER:-openai}
       LLM_API_KEY: ${LLM_API_KEY:-}
       JWT_SECRET: ${JWT_SECRET:-dev-secret-change-me}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
