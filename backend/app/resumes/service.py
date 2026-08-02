@@ -13,7 +13,8 @@ from __future__ import annotations
 from sqlalchemy.orm import Session
 
 from app.db.models import MasterResume, ResumeVersion, User
-from app.pipeline.orchestrator import TailoringResult
+from app.latex.json_model import ResumeJSON
+from app.pipeline.orchestrator import TailoringResult, load_resume_json
 from app.resumes.storage import ResumeStorage
 
 
@@ -122,6 +123,31 @@ def get_owned_resume_version(db: Session, user: User, version_id: str) -> Resume
     if version is None:
         raise ResumeVersionNotFoundError(version_id)
     return version
+
+
+def get_owned_version_json(
+    db: Session,
+    storage: ResumeStorage,
+    user: User,
+    version_id: str,
+) -> ResumeJSON:
+    """Return the ``ResumeJSON`` for ``version_id`` iff it belongs (via its
+    master resume) to ``user``, reusing
+    ``app.pipeline.orchestrator.load_resume_json`` (which prefers the
+    populated ``json_snapshot`` and falls back to re-parsing the stored
+    ``.tex``, preserving any ``locked`` flags already set) rather than
+    duplicating that logic.
+
+    Ownership is checked the same way ``get_owned_resume_version`` (used by
+    the tailoring route) checks it -- by a bare version id joined through
+    ``MasterResume`` -- rather than requiring a master resume id from the
+    URL, since the tailoring UI only has a version id in scope (it navigates
+    straight to ``/tailor/[versionId]``, not through a master-resume-scoped
+    route). Raises ``ResumeVersionNotFoundError`` if the version does not
+    exist or belongs to someone else, so callers can 404 uniformly.
+    """
+    version = get_owned_resume_version(db, user, version_id)
+    return load_resume_json(version, storage)
 
 
 def create_version_from_pipeline_result(

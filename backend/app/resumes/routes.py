@@ -11,10 +11,12 @@ from sqlalchemy.orm import Session
 from app.auth.deps import get_current_user
 from app.db.models import User
 from app.db.session import get_db
+from app.latex.json_model import ResumeJSON
 from app.resumes.service import (
     MasterResumeNotFoundError,
     ResumeVersionNotFoundError,
     create_master_resume,
+    get_owned_version_json,
     list_master_resumes,
     list_versions,
     restore_version,
@@ -108,6 +110,35 @@ def get_versions(
         )
         for v in versions
     ]
+
+
+@router.get(
+    "/versions/{version_id}/json",
+    response_model=ResumeJSON,
+)
+def get_resume_version_json(
+    version_id: str,
+    db: Session = Depends(get_db),
+    storage: ResumeStorage = Depends(get_storage),
+    user: User = Depends(get_current_user),
+) -> ResumeJSON:
+    """Return the structured ``ResumeJSON`` (sections/blocks, each block's
+    id/kind/text/locked flag) for a resume version owned by the current
+    user -- the data the tailoring UI needs to render section/bullet lock
+    checkboxes before starting a run.
+
+    Keyed by a bare ``version_id`` (not nested under a master resume id)
+    because the tailoring page only has a version id in scope -- it
+    navigates straight to ``/tailor/[versionId]``. Returns 404 if the
+    version does not exist or belongs to someone else (never 403, matching
+    the convention established by ``get_versions``/``restore_resume_version``).
+    """
+    try:
+        return get_owned_version_json(db, storage, user, version_id)
+    except ResumeVersionNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Resume version not found"
+        ) from exc
 
 
 @router.post(
