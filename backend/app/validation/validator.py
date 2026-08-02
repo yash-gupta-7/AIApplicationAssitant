@@ -92,7 +92,7 @@ _LATEX_SYNTAX = re.compile(r"[{}$&~^]")
 
 _WORD = re.compile(r"[A-Za-z][A-Za-z0-9+#./'-]*")
 # 40, 40%, 2.5, 1,200, 2M -- a magnitude claim in any of its spellings.
-_NUMBER = re.compile(r"\d[\d,.]*")
+_NUMBER = re.compile(r"\d(?:[.,]?\d)*")
 # Clause boundaries for binding a number to the specific claim it
 # accompanies: sentence punctuation plus the coordinating conjunctions an
 # LLM uses to bolt a second claim onto a sentence that already has one

@@ -235,6 +235,27 @@ def test_validate_edit_still_rejects_number_reused_for_new_claim_after_decimal_f
     assert any("40" in v and "new claim" in v for v in validation.violations)
 
 
+# --- Fix Round 3: trailing-period number must not merge clauses ---------
+
+
+def test_validate_edit_rejects_number_reused_across_sentence_boundary() -> None:
+    """The Round 2 masking fix greedily consumed the trailing "." of a
+    bare number like "12.", so its clause context merged across the
+    sentence boundary into the next sentence. That let a fabricated
+    reuse of "12" -- attached to a brand-new claim it was never
+    originally attached to -- slip through undetected."""
+    original = make_block("Grew the latency team to 12. Managed the revenue pipeline.")
+    result = make_result(
+        original,
+        "Grew the latency team to 12. Managed the revenue pipeline of 12.",
+    )
+
+    validation = validate_edit(original, result)
+
+    assert validation.passed is False
+    assert any("12" in v and "new claim" in v for v in validation.violations)
+
+
 # --- Fix Round 2: unchanged text echoing original LaTeX markup ----------
 
 
