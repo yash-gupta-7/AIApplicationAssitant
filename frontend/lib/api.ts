@@ -8,6 +8,12 @@
  *   POST /auth/login  { email, password } -> { access_token, token_type } (200)
  *   POST /resumes (multipart form: name, file) -> { master_resume_id, version } (201)
  *   GET  /resumes -> [{ id, name, created_at }, ...] (200)
+ *   GET  /resumes/{master_resume_id}/versions -> [{ id, version_number,
+ *        parent_version_id, created_at }, ...] (200)
+ *   POST /resumes/{master_resume_id}/versions/{version_id}/restore ->
+ *        { master_resume_id, version } (201)
+ *   GET  /resumes/{master_resume_id}/versions/{v1}/compare/{v2} ->
+ *        { sections: [{ name, word_diff }] } (200, Task 26)
  *   GET  /resumes/versions/{version_id}/json -> ResumeJSON (200)
  *   POST /resumes/{version_id}/tailor (multipart form: intensity,
  *        locked_block_ids, jd_text | jd_file, company?, recruiter_name?,
@@ -62,6 +68,31 @@ export interface MasterResume {
 export interface UploadResumeResponse {
   master_resume_id: string;
   version: number;
+}
+
+// --- Version history / compare types (see backend/app/resumes/routes.py's
+// `get_versions`/`restore_resume_version`/`compare_resume_versions`,
+// Tasks 5 and 26) --------------------------------------------------------
+
+export interface ResumeVersionSummary {
+  id: string;
+  version_number: number;
+  parent_version_id: string | null;
+  created_at: string;
+}
+
+export interface RestoreVersionResponse {
+  master_resume_id: string;
+  version: number;
+}
+
+export interface SectionDiff {
+  name: string;
+  word_diff: DiffToken[];
+}
+
+export interface VersionCompareResult {
+  sections: SectionDiff[];
 }
 
 // --- Tailoring types (see backend/app/latex/json_model.py and
@@ -274,6 +305,43 @@ export async function uploadResume(file: File, name: string): Promise<UploadResu
     body: form,
   });
   return handleResponse<UploadResumeResponse>(res);
+}
+
+export async function listVersions(masterResumeId: string): Promise<ResumeVersionSummary[]> {
+  const res = await fetch(`${API_URL}/resumes/${masterResumeId}/versions`, {
+    method: "GET",
+    headers: { ...authHeaders() },
+  });
+  return handleResponse<ResumeVersionSummary[]>(res);
+}
+
+export async function restoreVersion(
+  masterResumeId: string,
+  versionId: string
+): Promise<RestoreVersionResponse> {
+  const res = await fetch(
+    `${API_URL}/resumes/${masterResumeId}/versions/${versionId}/restore`,
+    {
+      method: "POST",
+      headers: { ...authHeaders() },
+    }
+  );
+  return handleResponse<RestoreVersionResponse>(res);
+}
+
+export async function compareVersions(
+  masterResumeId: string,
+  versionId1: string,
+  versionId2: string
+): Promise<VersionCompareResult> {
+  const res = await fetch(
+    `${API_URL}/resumes/${masterResumeId}/versions/${versionId1}/compare/${versionId2}`,
+    {
+      method: "GET",
+      headers: { ...authHeaders() },
+    }
+  );
+  return handleResponse<VersionCompareResult>(res);
 }
 
 export async function getResumeJson(versionId: string): Promise<ResumeJSON> {

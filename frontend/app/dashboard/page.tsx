@@ -12,6 +12,7 @@
  */
 
 import { useCallback, useEffect, useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import ResumeUpload from "@/components/ResumeUpload";
 import { ApiError, type MasterResume, clearToken, getToken, listResumes } from "@/lib/api";
@@ -86,6 +87,7 @@ export default function DashboardPage() {
                 <tr className="text-left border-b">
                   <th className="py-2">Name</th>
                   <th className="py-2">Uploaded</th>
+                  <th className="py-2" />
                 </tr>
               </thead>
               <tbody>
@@ -93,6 +95,15 @@ export default function DashboardPage() {
                   <tr key={resume.id} className="border-b" data-testid="resume-row">
                     <td className="py-2">{resume.name}</td>
                     <td className="py-2">{new Date(resume.created_at).toLocaleString()}</td>
+                    <td className="py-2">
+                      <Link
+                        href={`/resumes/${resume.id}`}
+                        className="text-sm underline"
+                        data-testid="resume-versions-link"
+                      >
+                        Versions
+                      </Link>
+                    </td>
                   </tr>
                 ))}
               </tbody>
