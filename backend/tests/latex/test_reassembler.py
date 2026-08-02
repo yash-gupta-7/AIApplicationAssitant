@@ -14,7 +14,7 @@ import pytest
 
 from app.latex.json_model import ResumeJSON, TextBlock, to_resume_json
 from app.latex.parser import parse_tex
-from app.latex.reassembler import escape_latex, reassemble
+from app.latex.reassembler import escape_latex, escape_latex_strict, reassemble
 
 FIXTURE_PATH = Path(__file__).parent.parent / "fixtures" / "sample_resume.tex"
 
@@ -88,7 +88,7 @@ def test_reassemble_replaces_only_targeted_span(
     out = reassemble(resume, {target.id: new_text})
 
     start, end = target.latex_span
-    escaped = escape_latex(new_text)
+    escaped = escape_latex_strict(new_text)
     # (a) the new bullet text lands exactly at the block's span
     assert out[start : start + len(escaped)] == escaped
     assert "99.99\\% uptime" in out
@@ -131,7 +131,7 @@ def test_reassemble_multiple_edits_do_not_corrupt_offsets(
 
     blocks = {b.id: b for b in all_blocks(resume)}
     replacements = [
-        (blocks[bid].latex_span[0], blocks[bid].latex_span[1], escape_latex(text))
+        (blocks[bid].latex_span[0], blocks[bid].latex_span[1], escape_latex_strict(text))
         for bid, text in edits.items()
     ]
     assert_untouched(fixture_tex, out, replacements)
@@ -203,3 +203,69 @@ class TestEscapeLatex:
         """The whole-document form of the round-trip property."""
         edits = {b.id: b.text for b in all_blocks(resume)}
         assert reassemble(resume, edits) == fixture_tex
+
+
+class TestEscapeLatexStrict:
+    """`escape_latex_strict` is the path for genuinely edited (non-LaTeX)
+    text: unconditional, per-character escaping with no "already balanced"
+    leniency. These guard the bug the lenient `escape_latex` has when
+    misapplied to freshly written prose.
+    """
+
+    def test_two_literal_dollar_figures_are_both_escaped(self) -> None:
+        # The exact regression case: an even number of bare `$` in new LLM
+        # text must NOT be treated as balanced math-mode delimiters, or the
+        # currency symbols silently vanish from the compiled PDF.
+        assert escape_latex_strict("Grew ARR from $1M to $5M in 18 months.") == (
+            "Grew ARR from \\$1M to \\$5M in 18 months."
+        )
+
+    def test_literal_braces_are_escaped(self) -> None:
+        assert escape_latex_strict("Built {internal} tooling") == (
+            "Built \\{internal\\} tooling"
+        )
+
+    def test_backslash_letter_sequence_is_escaped_not_treated_as_control_word(
+        self,
+    ) -> None:
+        # A Windows-style path: `\U` must not be read as the start of a
+        # control word -- every bare backslash is escaped, unconditionally.
+        assert escape_latex_strict("C:\\Users\\dev") == (
+            "C:\\textbackslash{}Users\\textbackslash{}dev"
+        )
+
+    def test_is_unconditional_even_when_globally_balanced(self) -> None:
+        # Unlike `escape_latex`, balance never grants leniency: every bare
+        # special character is escaped regardless of what else is in the
+        # string.
+        assert escape_latex_strict("$O(n^2)$ and #tags & 100%") == (
+            "\\$O(n\\textasciicircum{}2)\\$ and \\#tags \\& 100\\%"
+        )
+
+
+class TestReassembleProvenance:
+    """`reassemble` decides which escaper to use by comparing the incoming
+    text to `block.text` directly, not by inferring provenance from a
+    heuristic on the text's shape.
+    """
+
+    def test_unedited_block_text_round_trips_byte_for_byte(
+        self, resume: ResumeJSON, fixture_tex: str
+    ) -> None:
+        block = all_blocks(resume)[0]
+        start, end = block.latex_span
+        out = reassemble(resume, {block.id: block.text})
+        assert out == fixture_tex
+        assert out[start:end] == fixture_tex[start:end]
+
+    def test_edited_dollar_figures_are_escaped_in_the_document(
+        self, resume: ResumeJSON
+    ) -> None:
+        experience = next(s for s in resume.sections if s.name == "Experience")
+        target = [b for b in experience.blocks if b.kind == "bullet"][0]
+        new_text = "Grew ARR from $1M to $5M in 18 months."
+
+        out = reassemble(resume, {target.id: new_text})
+
+        assert "Grew ARR from \\$1M to \\$5M in 18 months." in out
+        assert "Grew ARR from $1M to $5M in 18 months." not in out

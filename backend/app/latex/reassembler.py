@@ -22,13 +22,39 @@ braces, balanced math mode) and escapes only characters that are bare --
 i.e. that would break compilation or silently change meaning. This makes it
 idempotent on real LaTeX, which is what lets an unedited block round-trip
 to its original source byte-for-byte.
+
+Provenance, not heuristics
+--------------------------
+The leniency above is only safe when the text actually *is* the original
+LaTeX span. Applying it to freshly written prose -- e.g. an LLM's edited
+bullet text -- is unsound: a "balanced ``$`` count" or "balanced braces"
+check is a property of the *whole string*, not of any single character, so
+one stray ``$`` or brace elsewhere in the text flips how every other
+``$``/``{``/``}`` in that same string is interpreted. Concretely,
+``"Grew ARR from $1M to $5M in 18 months."`` has an even number of ``$``
+and would, under the lenient rules, be treated as balanced math-mode
+delimiters and passed through verbatim -- silently dropping both currency
+symbols from the compiled PDF.
+
+:func:`reassemble` therefore never applies the lenient path to genuinely
+edited text. It compares the incoming text to ``block.text`` directly:
+
+* If they're equal, the span is unedited -- the original LaTeX source for
+  that span is already correct, so it's spliced back in as-is (no escaping
+  call at all).
+* If they differ, it's a real edit (LLM or caller), and it goes through
+  :func:`escape_latex_strict`, which escapes every bare ``$ { } & % # _ ~
+  ^ \\`` unconditionally, with no "already looks balanced/valid" leniency.
+
+This removes the ambiguity entirely: unedited blocks never go through the
+lenient escaper, and edited blocks are always strictly escaped.
 """
 
 from __future__ import annotations
 
 from app.latex.json_model import ResumeJSON, TextBlock
 
-__all__ = ["reassemble", "escape_latex"]
+__all__ = ["reassemble", "escape_latex", "escape_latex_strict"]
 
 # Characters that `\x` escapes to a literal glyph in LaTeX.
 _ESCAPABLE = frozenset("&%$#_{}")
@@ -135,6 +161,36 @@ def escape_latex(text: str) -> str:
     return "".join(out)
 
 
+def escape_latex_strict(text: str) -> str:
+    """Make freshly written prose safe to splice into a `.tex` document.
+
+    Unlike :func:`escape_latex`, this has no leniency: every bare special
+    character is escaped unconditionally, character by character, with no
+    string-wide "is this already balanced/valid LaTeX" heuristic. This is
+    the correct function for text that is *not* itself a LaTeX source slice
+    -- e.g. an LLM's edited bullet text -- because a global "looks
+    balanced" check on such text is unsound: one stray ``$`` or brace
+    elsewhere in the string would otherwise flip how every other
+    ``$``/``{``/``}`` in that same string is treated (see module
+    docstring). Every ``$ { } & % # _ ~ ^ \\`` is escaped, always,
+    regardless of context -- so two literal dollar figures in the same
+    bullet (``"Grew ARR from $1M to $5M..."``) both become ``\\$``, and a
+    stray backslash before letters (e.g. a Windows path) is escaped to
+    ``\\textbackslash{}`` rather than treated as a control word.
+    """
+    out: list[str] = []
+    for char in text:
+        if char in _COMMAND_FORM:
+            out.append(_COMMAND_FORM[char])
+        elif char in _ALWAYS_ESCAPE:
+            out.append(_ALWAYS_ESCAPE[char])
+        elif char in "$_{}":
+            out.append("\\" + char)
+        else:
+            out.append(char)
+    return "".join(out)
+
+
 def _escaped_at(text: str, index: int) -> bool:
     """Whether `text[index]` is preceded by an odd run of backslashes."""
     backslashes = 0
@@ -152,10 +208,18 @@ def _index_blocks(resume_json: ResumeJSON) -> dict[str, TextBlock]:
 def reassemble(resume_json: ResumeJSON, edits: dict[str, str]) -> str:
     """Return `resume_json.raw_tex` with each edited block's span replaced.
 
-    `edits` maps ``TextBlock.id`` to the block's new text. Each replacement
-    is LaTeX-escaped by :func:`escape_latex` and spliced into exactly that
-    block's ``latex_span``; every other byte of the document is copied
-    through unchanged. With no edits this is the identity function.
+    `edits` maps ``TextBlock.id`` to the block's new text. For each named
+    block:
+
+    * If the new text is identical to ``block.text``, the span is
+      unedited -- the original LaTeX bytes are copied through as-is, with
+      no call to either escaper (its LaTeX source was already correct).
+    * Otherwise it's a genuine edit, and the new text is escaped with
+      :func:`escape_latex_strict` (unconditional, per-character escaping,
+      no "already balanced" leniency) before being spliced in.
+
+    Every other byte of the document is copied through unchanged. With no
+    edits this is the identity function.
 
     Replacements are applied in descending start-offset order, so patching
     a later span never shifts the offsets of the earlier spans still
@@ -173,13 +237,18 @@ def reassemble(resume_json: ResumeJSON, edits: dict[str, str]) -> str:
         raise KeyError(f"unknown block id(s): {', '.join(unknown)}")
 
     targets = sorted(
-        (blocks[block_id].latex_span, new_text) for block_id, new_text in edits.items()
+        (blocks[block_id].latex_span, new_text, blocks[block_id].text)
+        for block_id, new_text in edits.items()
     )
-    for ((_, prev_end), _), ((next_start, _), _) in zip(targets, targets[1:]):
+    for ((_, prev_end), _, _), ((next_start, _), _, _) in zip(targets, targets[1:]):
         if next_start < prev_end:
             raise ValueError("edited blocks have overlapping latex_spans")
 
     out = resume_json.raw_tex
-    for (start, end), new_text in reversed(targets):
-        out = out[:start] + escape_latex(new_text) + out[end:]
+    for (start, end), new_text, original_text in reversed(targets):
+        if new_text == original_text:
+            replacement = out[start:end]  # unedited: re-emit the original LaTeX as-is
+        else:
+            replacement = escape_latex_strict(new_text)
+        out = out[:start] + replacement + out[end:]
     return out
