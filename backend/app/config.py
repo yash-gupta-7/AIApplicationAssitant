@@ -17,6 +17,7 @@ class Settings(BaseSettings):
             via docker-compose.yml for containerized runs.
         STORAGE_BACKEND: Where generated artifacts (PDFs, uploads) are
             stored, e.g. "local" or "s3".
+        S3_BUCKET: Name of the S3 bucket used when STORAGE_BACKEND is "s3".
         LLM_PROVIDER: Which LLM provider to use for tailoring, e.g.
             "anthropic" or "openai".
         LLM_API_KEY: API key for the configured LLM provider.
@@ -31,6 +32,7 @@ class Settings(BaseSettings):
 
     DATABASE_URL: str = "sqlite:///./dev.db"
     STORAGE_BACKEND: str = "local"
+    S3_BUCKET: str = ""
     LLM_PROVIDER: str = "anthropic"
     LLM_API_KEY: str = ""
     JWT_SECRET: str = "dev-secret-change-me"
