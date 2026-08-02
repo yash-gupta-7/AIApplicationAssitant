@@ -41,7 +41,7 @@ export default function TailorPage() {
   const [resumeError, setResumeError] = useState<string | null>(null);
 
   const [jd, setJd] = useState<JDInputValue>(EMPTY_JD_INPUT_VALUE);
-  const [intensity, setIntensity] = useState<TailoringIntensity>("moderate");
+  const [intensity, setIntensity] = useState<TailoringIntensity>("balanced");
   const [lockedBlockIds, setLockedBlockIds] = useState<Set<string>>(new Set());
 
   const [submitting, setSubmitting] = useState(false);
@@ -181,7 +181,7 @@ export default function TailorPage() {
               data-testid="intensity-select"
             >
               <option value="conservative">Conservative</option>
-              <option value="moderate">Moderate</option>
+              <option value="balanced">Balanced</option>
               <option value="aggressive">Aggressive</option>
             </select>
           </label>

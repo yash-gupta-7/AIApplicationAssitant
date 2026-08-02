@@ -62,7 +62,7 @@ export interface ResumeJSON {
 
 /** Tailoring intensity levels accepted by `POST /resumes/{version_id}/tailor`
  * (see `app.db.models.TailoringIntensity`). */
-export type TailoringIntensity = "conservative" | "moderate" | "aggressive";
+export type TailoringIntensity = "conservative" | "balanced" | "aggressive";
 
 export interface StartTailoringPayload {
   intensity: TailoringIntensity;
