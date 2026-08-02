@@ -10,7 +10,10 @@ Anthropic/OpenAI) lands in a later phase and simply needs to satisfy this
 
 from __future__ import annotations
 
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    from app.config import Settings
 
 
 class LLMClient(Protocol):
@@ -23,3 +26,24 @@ class LLMClient(Protocol):
 
     def complete(self, system: str, user: str, *, max_tokens: int) -> str:
         ...
+
+
+def get_llm_client(settings: "Settings") -> LLMClient:
+    """Construct the concrete ``LLMClient`` for ``settings.LLM_PROVIDER``.
+
+    Mirrors the factory-less gating pattern used by
+    ``app.embeddings.client.OpenAIEmbeddingClient`` (Task 13): each provider
+    SDK is imported lazily inside its client's ``__init__``, so neither the
+    ``openai`` nor ``anthropic`` package needs to be installed unless the
+    corresponding provider is actually selected.
+    """
+    if settings.LLM_PROVIDER == "openai":
+        from app.llm.openai_client import OpenAIClient
+
+        return OpenAIClient()
+    if settings.LLM_PROVIDER == "anthropic":
+        from app.llm.anthropic_client import AnthropicClient
+
+        return AnthropicClient()
+
+    raise ValueError(f"Unsupported LLM_PROVIDER: {settings.LLM_PROVIDER!r}")
