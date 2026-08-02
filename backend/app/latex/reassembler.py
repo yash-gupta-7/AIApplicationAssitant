@@ -10,11 +10,32 @@ looks exactly like the original apart from the words that changed.
 Escaping note
 -------------
 ``TextBlock.text`` is a *raw slice* of ``raw_tex`` (see
-``app.latex.json_model``), so a block's text is LaTeX, not plain prose:
-the fixture's bullet is stored as ``"Reduced API p95 latency by 40\\%..."``
-with the backslash intact. Edits therefore also come back as LaTeX-shaped
-text, and a naive "escape every special character" pass would double-escape
-them (``\\%`` -> ``\\textbackslash{}\\%``) and corrupt the document.
+``app.latex.json_model``), so a block's *original* text is LaTeX, not plain
+prose: the fixture's bullet is stored as
+``"Reduced API p95 latency by 40\\%..."`` with the backslash intact. A naive
+"escape every special character" pass applied to that original text would
+double-escape it (``\\%`` -> ``\\textbackslash{}\\%``) and corrupt the
+document -- which is why an *unedited* span is never re-escaped at all (see
+below).
+
+That LaTeX-shaped original is a property of ``block.text`` only. The
+contract for ``reassemble``'s ``new_text`` argument (the ``edits`` dict
+values) is the opposite: any value that is not byte-identical to
+``block.text`` is treated as a genuine edit and MUST be plain text --
+ordinary prose with no pre-existing LaTeX escapes or markup. Callers
+(including a future LLM-based block editor) must not hand back LaTeX-shaped
+text -- e.g. the original ``block.text`` lightly rephrased so that ``\\%``,
+``\\textbf{...}``, or ``$O(n^2)$`` survive in the returned string -- as an
+"edit", because :func:`escape_latex_strict` will escape it a second time
+and corrupt it (``\\%`` -> ``\\textbackslash{}\\%``, math mode destroyed,
+etc). The only supported way to leave a block completely unchanged is to
+return ``new_text`` exactly equal to ``block.text``; that is what the
+identity short-circuit below is for, and it is the correct way to express
+"no edit" -- not a lightly-touched copy of the original LaTeX. Converting a
+block's original LaTeX-shaped ``.text`` into plain text before handing it
+to an editor (e.g. an LLM) is the responsibility of that future caller, not
+of this module; see :func:`unescape_latex` for a convenience inverse of
+:func:`escape_latex` that such a caller can use.
 
 :func:`escape_latex` is consequently *conservative*: it preserves syntax
 that is already valid LaTeX (escape sequences, control words, balanced
@@ -47,7 +68,14 @@ edited text. It compares the incoming text to ``block.text`` directly:
   ^ \\`` unconditionally, with no "already looks balanced/valid" leniency.
 
 This removes the ambiguity entirely: unedited blocks never go through the
-lenient escaper, and edited blocks are always strictly escaped.
+lenient escaper, and edited blocks are always strictly escaped -- which is
+exactly why an edited value must be plain text and not a lightly-touched
+copy of ``block.text``'s LaTeX: there is no third path that re-applies
+leniency to a "mostly original" string. See
+``TestReassembleProvenance::test_re_escaping_latex_shaped_edit_is_a_documented_misuse``
+in the test suite for a worked example of the corruption this causes when
+misused, kept intentionally uncorrected as a record of the contract
+boundary.
 """
 
 from __future__ import annotations
@@ -188,6 +216,44 @@ def escape_latex_strict(text: str) -> str:
             out.append("\\" + char)
         else:
             out.append(char)
+    return "".join(out)
+
+
+def unescape_latex(text: str) -> str:
+    """Convert LaTeX-escaped text back into plain prose (inverse of the
+    escaping applied by :func:`escape_latex_strict` / the ``_ALWAYS_ESCAPE``
+    and ``_COMMAND_FORM`` tables above).
+
+    This is a convenience for a *future* caller -- e.g. Task 15's LLM block
+    editor -- that needs to turn ``block.text`` (LaTeX-shaped, per
+    ``TextBlock``'s invariant) into plain text before handing it to an LLM,
+    so that whatever the LLM returns is the plain prose ``reassemble``'s
+    ``new_text`` contract requires. Not exported, and not called anywhere in
+    this module: :func:`reassemble` never needs to unescape anything.
+    """
+    replacements = [
+        ("\\textbackslash{}", "\\"),
+        ("\\textasciitilde{}", "~"),
+        ("\\textasciicircum{}", "^"),
+        ("\\&", "&"),
+        ("\\%", "%"),
+        ("\\#", "#"),
+        ("\\$", "$"),
+        ("\\_", "_"),
+        ("\\{", "{"),
+        ("\\}", "}"),
+    ]
+    out: list[str] = []
+    i = 0
+    while i < len(text):
+        for escaped, plain in replacements:
+            if text.startswith(escaped, i):
+                out.append(plain)
+                i += len(escaped)
+                break
+        else:
+            out.append(text[i])
+            i += 1
     return "".join(out)
 
 

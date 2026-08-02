@@ -269,3 +269,40 @@ class TestReassembleProvenance:
 
         assert "Grew ARR from \\$1M to \\$5M in 18 months." in out
         assert "Grew ARR from $1M to $5M in 18 months." not in out
+
+    def test_re_escaping_latex_shaped_edit_is_a_documented_misuse(
+        self, resume: ResumeJSON
+    ) -> None:
+        """Documents the contract boundary the module docstring warns about.
+
+        `reassemble`'s `new_text` contract requires plain text for anything
+        that is not byte-identical to `block.text`. This test simulates the
+        misuse case a naive future caller (e.g. Task 15's LLM block editor)
+        could hit: it takes a block whose *original* `.text` is a real LaTeX
+        span containing `\\%`, makes a trivial one-word edit while leaving
+        the LaTeX markup intact, and passes that LaTeX-shaped string back as
+        `new_text`. Because it isn't byte-identical to `block.text`, it goes
+        down the strict-escape path and gets double-escaped -- `\\%` becomes
+        `\\textbackslash{}\\%` instead of staying `\\%`. This is the corrupted
+        output the docstring warns about; it is asserted here (not fixed)
+        to document the boundary for future implementers, per Task 8's
+        review: the fix is a documented contract, not new escaping logic.
+        """
+        experience = next(s for s in resume.sections if s.name == "Experience")
+        target = next(
+            b for b in experience.blocks if b.kind == "bullet" and "40\\%" in b.text
+        )
+        assert "40\\%" in target.text  # sanity: original is LaTeX-shaped
+
+        # A "lightly edited" LaTeX-shaped string: same markup, one word
+        # changed ("Reduced" -> "Lowered"), exactly what an LLM asked to
+        # tweak `block.text` in place might hand back.
+        naive_edit = target.text.replace("Reduced", "Lowered", 1)
+        assert naive_edit != target.text  # it is treated as a genuine edit
+
+        out = reassemble(resume, {target.id: naive_edit})
+
+        # Misuse case, documented not fixed: the surviving `\%` gets escaped
+        # a second time, corrupting the compiled output.
+        assert "\\textbackslash{}\\%" in out
+        assert "40\\%" not in out
