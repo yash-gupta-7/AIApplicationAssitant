@@ -143,6 +143,35 @@ def _is_eligible(section_name: str, block, locked_block_ids: set[str]) -> bool:
     return not (block.locked or block.id in locked_block_ids)
 
 
+def _restore_locked_flags(original: ResumeJSON, reparsed: ResumeJSON) -> None:
+    """Re-apply each block's ``locked`` flag from ``original`` onto ``reparsed``, in place.
+
+    ``reparsed`` comes from re-running the parser over ``patched_tex`` (see
+    the bottom of :func:`run_tailoring`), which reconstructs every
+    ``TextBlock`` from scratch and always defaults ``locked`` to ``False`` --
+    it has no way to know what the pre-edit model had recorded, since
+    ``locked`` is state that lives only in the JSON model, never in the
+    ``.tex`` source itself. Left uncorrected, every user's lock setting on a
+    resume would silently reset after one tailoring run.
+
+    This relies on block ids being stable across the reparse: a run only
+    changes block *text*, never section/bullet layout, and
+    ``app.latex.json_model.to_resume_json`` derives each id purely from a
+    block's section name and its position within that section
+    (``section_block_id``), so the same structure reparsed yields the same
+    ids.
+    """
+    locked_ids = {
+        block.id for section in original.sections for block in section.blocks if block.locked
+    }
+    if not locked_ids:
+        return
+    for section in reparsed.sections:
+        for block in section.blocks:
+            if block.id in locked_ids:
+                block.locked = True
+
+
 def _apply_edits(resume: ResumeJSON, edits: dict[str, str]) -> ResumeJSON:
     """A copy of ``resume`` with each named block's ``text`` replaced.
 
@@ -221,12 +250,16 @@ def run_tailoring(
     patched_tex = reassemble(original, staged)
     compiled = compile_tex(patched_tex, deps.workdir)
 
+    # Re-derived from the patched source rather than returned as the
+    # plain-text `candidate`, so the returned model keeps the invariant
+    # every other consumer relies on: `block.text` is a raw slice of
+    # `raw_tex` at `block.latex_span`. That reparse has no way to recover
+    # `locked`, so it is restored from `original` by block id afterward.
+    new_resume_json = to_resume_json(parse_tex(patched_tex), patched_tex)
+    _restore_locked_flags(original, new_resume_json)
+
     return TailoringResult(
-        # Re-derived from the patched source rather than returned as the
-        # plain-text `candidate`, so the returned model keeps the invariant
-        # every other consumer relies on: `block.text` is a raw slice of
-        # `raw_tex` at `block.latex_span`.
-        new_resume_json=to_resume_json(parse_tex(patched_tex), patched_tex),
+        new_resume_json=new_resume_json,
         patched_tex=patched_tex,
         pdf_bytes=compiled.pdf_bytes,
         change_report=build_change_report(accepted),

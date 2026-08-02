@@ -77,6 +77,21 @@ FABRICATED_EDIT = (
     "Aligned with the JD's infrastructure stack.",
 )
 
+# Rewrites built entirely out of `app.validation.validator._STOPWORDS` (so
+# each individual edit passes `validate_edit`'s fabrication check on its
+# own) but drastically shorter than the original block -- enough that
+# applying all of them at once trips `validate_resume`'s whole-document
+# word-count floor (`MIN_WORD_COUNT_RATIO`), even though no single edit is
+# rejectable by itself. Used to exercise the resume-level-discard branch.
+DESTRUCTIVE_EDITS: dict[str, tuple[str, str]] = {
+    "job-scheduling": ("Built and shipped.", "Shortened for the test."),
+    "p95 latency": ("Reduced and improved.", "Shortened for the test."),
+    "billing": ("Led and drove.", "Shortened for the test."),
+    "nightly batch": ("Cut and reduced.", "Shortened for the test."),
+    "tailors LaTeX": ("Built and shipped.", "Shortened for the test."),
+    "byte-for-byte": ("Maintained and used.", "Shortened for the test."),
+}
+
 
 class FakeLLMClient:
     """Test double for ``LLMClient``.
@@ -85,16 +100,29 @@ class FakeLLMClient:
     canned block-edit JSON response for every other call, chosen by
     matching a key from ``edits`` against the block text in the user
     prompt. Records which blocks it was asked about.
+
+    ``unparseable`` names keys (matched the same way as ``edits``) whose
+    every call returns a non-JSON string instead of a canned response --
+    used to force ``app.llm.block_editor.edit_block`` to exhaust its
+    retries and raise ``BlockEditError`` for that one block.
     """
 
-    def __init__(self, edits: dict[str, tuple[str, str]]) -> None:
+    def __init__(
+        self,
+        edits: dict[str, tuple[str, str]],
+        unparseable: frozenset[str] = frozenset(),
+    ) -> None:
         self._edits = edits
+        self._unparseable = unparseable
         self.edited_texts: list[str] = []
 
     def complete(self, system: str, user: str, *, max_tokens: int) -> str:
         if "job description analyzer" in system:
             return JD_JSON
         self.edited_texts.append(user)
+        for key in self._unparseable:
+            if key in user:
+                return "not valid json"
         for key, (updated_text, reason) in self._edits.items():
             if key in user:
                 return json.dumps({"updated_text": updated_text, "reason": reason})
@@ -128,6 +156,22 @@ class FakeStorage:
 
     def load(self, key: str) -> bytes:
         return self.blobs[key]
+
+
+class ExplodingStorage:
+    """A ``ResumeStorage`` double that fails the test if ever touched.
+
+    Used to prove ``load_resume_json`` took the ``json_snapshot`` bridge
+    path rather than falling back to reading ``.tex`` from storage.
+    """
+
+    def save(self, key: str, content: bytes) -> str:
+        raise AssertionError("storage.save should not be called by run_tailoring")
+
+    def load(self, key: str) -> bytes:
+        raise AssertionError(
+            "storage.load should not be called when json_snapshot is populated"
+        )
 
 
 @pytest.fixture(scope="module")
@@ -296,3 +340,146 @@ def test_run_tailoring_skips_locked_blocks(resume_version, storage, original, tm
     assert "Led migration of the billing" in result.patched_tex
     # A locked block is never sent to the LLM at all.
     assert not any("billing" in prompt for prompt in llm.edited_texts)
+
+
+def test_run_tailoring_discards_whole_run_on_resume_level_validation_failure(
+    resume_version, storage, original, tmp_path
+):
+    """The most destructive path: every individual edit passes
+    ``validate_edit`` (each rewrite reuses only stopwords, so nothing is
+    fabricated), but applying all of them collapses the resume's total word
+    count below ``MIN_WORD_COUNT_RATIO``. That failure isn't attributable to
+    any single block, so the whole run's staged edits must be discarded and
+    the original resume returned untouched.
+    """
+    llm = FakeLLMClient(DESTRUCTIVE_EDITS)
+
+    result = run_tailoring(
+        resume_version=resume_version,
+        jd_text=JD_TEXT,
+        intensity="balanced",
+        locked_block_ids=set(),
+        deps=deps_for(llm, storage, tmp_path),
+    )
+
+    assert result.change_report == []
+    assert result.patched_tex == original.raw_tex
+    assert result.new_resume_json == original
+    assert result.pdf_bytes is None
+    assert "skipped" in result.compile_log
+
+    # Every block -- not just some -- reverted to its pre-run text.
+    new_blocks = blocks_by_id(result.new_resume_json)
+    old_blocks = blocks_by_id(original)
+    assert new_blocks == old_blocks
+
+    assert len(result.rejected_edits) == 1
+    assert "resume-level validation failed" in result.rejected_edits[0]
+    assert "word count" in result.rejected_edits[0]
+
+
+def test_run_tailoring_reports_block_edit_error_without_derailing_other_blocks(
+    resume_version, storage, original, tmp_path
+):
+    """One block's LLM call exhausts its retries (``BlockEditError``) while
+    every other eligible block still succeeds normally."""
+    failing_id = block_id_containing(original, "billing")
+    llm = FakeLLMClient(SAFE_EDITS, unparseable=frozenset({"billing"}))
+
+    result = run_tailoring(
+        resume_version=resume_version,
+        jd_text=JD_TEXT,
+        intensity="balanced",
+        locked_block_ids=set(),
+        deps=deps_for(llm, storage, tmp_path),
+    )
+
+    assert any(
+        entry.startswith(f"{failing_id}: LLM edit failed") for entry in result.rejected_edits
+    )
+    assert len(result.rejected_edits) == 1
+
+    # The failing block keeps its original text; the others still landed.
+    new_blocks = blocks_by_id(result.new_resume_json)
+    old_blocks = blocks_by_id(original)
+    assert new_blocks[failing_id].text == old_blocks[failing_id].text
+
+    report_ids = {entry.block_id for entry in result.change_report}
+    assert failing_id not in report_ids
+    assert len(report_ids) == len(SAFE_EDITS) - 1
+    for block_id in report_ids:
+        assert new_blocks[block_id].text != old_blocks[block_id].text
+
+
+def test_run_tailoring_uses_json_snapshot_when_present(resume_version, original, tmp_path):
+    """When ``json_snapshot`` is populated, ``load_resume_json`` must use it
+    directly rather than falling back to re-parsing ``.tex`` from storage.
+    ``ExplodingStorage`` fails the test the moment ``load``/``save`` is
+    called, so a passing run proves the snapshot branch was taken.
+    """
+    llm = FakeLLMClient(SAFE_EDITS)
+    version = ResumeVersion(
+        id="version-1",
+        master_resume_id="master-1",
+        version_number=1,
+        tex_storage_key="user/master-1/v1.tex",
+        json_snapshot=original.model_dump(mode="json"),
+    )
+
+    result = run_tailoring(
+        resume_version=version,
+        jd_text=JD_TEXT,
+        intensity="balanced",
+        locked_block_ids=set(),
+        deps=deps_for(llm, ExplodingStorage(), tmp_path),
+    )
+
+    assert result.rejected_edits == []
+    assert len(result.change_report) == len(SAFE_EDITS)
+
+
+def test_run_tailoring_snapshot_locked_flag_is_enforced_and_survives_the_run(
+    resume_version, original, tmp_path
+):
+    """A block locked purely via ``json_snapshot`` (never via
+    ``locked_block_ids``) must (a) never be sent to the LLM, and (b) come
+    back out of ``run_tailoring`` still marked ``locked=True`` in
+    ``new_resume_json`` -- covering both the snapshot-locked-enforcement
+    branch and the Important-1 fix (``locked`` surviving the
+    re-parse-from-``patched_tex`` step at the end of ``run_tailoring``).
+    """
+    llm = FakeLLMClient(SAFE_EDITS)
+    locked_id = block_id_containing(original, "billing")
+
+    snapshot_model = original.model_copy(deep=True)
+    for section in snapshot_model.sections:
+        for block in section.blocks:
+            if block.id == locked_id:
+                block.locked = True
+
+    version = ResumeVersion(
+        id="version-1",
+        master_resume_id="master-1",
+        version_number=1,
+        tex_storage_key="user/master-1/v1.tex",
+        json_snapshot=snapshot_model.model_dump(mode="json"),
+    )
+
+    result = run_tailoring(
+        resume_version=version,
+        jd_text=JD_TEXT,
+        intensity="balanced",
+        locked_block_ids=set(),  # deliberately empty: the snapshot alone locks it
+        deps=deps_for(llm, ExplodingStorage(), tmp_path),
+    )
+
+    assert result.rejected_edits == []
+    assert locked_id not in {entry.block_id for entry in result.change_report}
+    assert len(result.change_report) == len(SAFE_EDITS) - 1
+    # Never sent to the LLM at all.
+    assert not any("billing" in prompt for prompt in llm.edited_texts)
+
+    new_blocks = blocks_by_id(result.new_resume_json)
+    assert new_blocks[locked_id].text == blocks_by_id(original)[locked_id].text
+    # The `locked` flag itself survives the reparse-from-patched_tex step.
+    assert new_blocks[locked_id].locked is True
