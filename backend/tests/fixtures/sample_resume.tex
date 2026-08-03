@@ -1,0 +1,42 @@
+\documentclass[11pt,letterpaper]{article}
+\usepackage[margin=0.75in]{geometry}
+\usepackage{enumitem}
+\pagestyle{empty}
+
+\newcommand{\contact}[4]{%
+  \begin{center}
+    {\LARGE #1} \\
+    #2 \quad | \quad #3 \quad | \quad #4
+  \end{center}
+}
+
+% Bullet helper: wraps the item text in a nested group.
+\newcommand{\resumeItem}[1]{\item {\small{#1}}}
+
+\begin{document}
+
+\contact{Jane Doe}{jane.doe@example.com}{555-123-4567}{linkedin.com/in/janedoe}
+
+\section*{Experience}
+\textbf{Software Engineer}, Acme Corp \hfill 2022--Present
+\begin{itemize}[leftmargin=*]
+  \item Designed and shipped a distributed job-scheduling service handling 2M+ tasks/day.
+  \item Reduced API p95 latency by 40\% through query optimization and caching.
+  \resumeItem{Led migration of the billing \& reporting pipeline to event-driven ingestion.}
+  \resumeItem{Cut nightly batch runtime from $O(n^2)$ to $O(n \log n)$ using an index on user\_id.}
+\end{itemize}
+
+\section*{Projects}
+\textbf{Resume Tailoring Agent} \hfill 2026
+\begin{itemize}[leftmargin=*]
+  \item Built an AI-driven pipeline that tailors LaTeX resumes to job descriptions.
+  \resumeItem{Preserved byte-for-byte fidelity via a span-tracking parser \& reassembler.}
+\end{itemize}
+
+\section*{Skills}
+Python, FastAPI, SQLAlchemy, PostgreSQL, Docker, AWS
+
+\section*{Education}
+B.S. in Computer Science, State University \hfill 2018--2022
+
+\end{document}

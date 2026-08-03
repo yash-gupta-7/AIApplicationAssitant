@@ -1,0 +1,96 @@
+services:
+  backend:
+    build: ./backend
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: postgresql+psycopg2://resume:resume@db:5432/resume
+      STORAGE_BACKEND: local
+      LLM_PROVIDER: ${LLM_PROVIDER:-openai}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      JWT_SECRET: ${JWT_SECRET:-dev-secret-change-me}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
+    volumes:
+      - ./backend/app:/app/app
+      # LocalStorage (STORAGE_BACKEND=local) writes uploaded .tex/.pdf files
+      # under /app/data. Without a named volume those files live only in the
+      # container's writable layer and vanish on `docker compose down`/rebuild
+      # -- while every ResumeVersion row referencing them survives in the
+      # `db-data` volume, leaving dangling rows pointing at missing files.
+      - resume-data:/app/data
+    # `curl` is installed explicitly by backend/Dockerfile -- the base
+    # python:3.12-slim image ships neither curl nor wget -- so this probe has
+    # a binary to run. `/health` is defined in app/main.py.
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    # Was a bare `- db`, which only waits for the container to start, not for
+    # Postgres to accept connections -- on a cold volume the backend would
+    # come up against a database still running initdb.
+    depends_on:
+      db:
+        condition: service_healthy
+
+  frontend:
+    build: ./frontend
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      NEXT_PUBLIC_API_URL: http://localhost:8000
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+      - /app/.next
+    depends_on:
+      backend:
+        condition: service_healthy
+
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: resume
+      POSTGRES_PASSWORD: resume
+      POSTGRES_DB: resume
+    ports:
+      - "5432:5432"
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    # `-d resume` matters on a cold volume: without an explicit database,
+    # pg_isready can report ready against the bootstrap database before
+    # initdb has finished creating POSTGRES_DB.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U resume -d resume"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  storage:
+    image: minio/minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - storage-data:/data
+    # No healthcheck: this service is profile-gated and unused by the default
+    # stack (STORAGE_BACKEND=local), and nothing depends_on it, so a probe
+    # here would gate nothing while risking a wrong command in an image this
+    # project has never actually run.
+    profiles:
+      - storage
+
+volumes:
+  db-data:
+  resume-data:
+  storage-data:

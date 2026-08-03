@@ -1,0 +1,31 @@
+"""OpenAI-backed implementation of :class:`app.llm.client.LLMClient`."""
+
+from __future__ import annotations
+
+
+class OpenAIClient:
+    """``LLMClient`` implementation backed by the OpenAI Chat Completions API.
+
+    Mirrors ``OpenAIEmbeddingClient`` in ``app.embeddings.client`` (Task 13):
+    the OpenAI SDK is imported lazily inside ``__init__`` so importing this
+    module never requires the ``openai`` package to be installed unless this
+    class is actually instantiated.
+    """
+
+    def __init__(self, api_key: str, model: str = "gpt-4o-mini") -> None:
+        from openai import OpenAI  # local import: optional dependency at runtime only
+
+        self.api_key = api_key
+        self._model = model
+        self._client = OpenAI(api_key=api_key)
+
+    def complete(self, system: str, user: str, *, max_tokens: int) -> str:
+        response = self._client.chat.completions.create(
+            model=self._model,
+            max_tokens=max_tokens,
+            messages=[
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+        )
+        return response.choices[0].message.content or ""
