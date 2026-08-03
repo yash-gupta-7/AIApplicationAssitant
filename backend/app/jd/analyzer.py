@@ -17,7 +17,7 @@ import json
 
 from pydantic import BaseModel
 
-from app.llm.client import LLMClient
+from app.llm.client import LLMClient, strip_markdown_json_fence
 
 _MAX_ATTEMPTS = 2
 
@@ -78,7 +78,7 @@ def analyze_jd(text: str, llm: LLMClient) -> JDAnalysis:
     for _attempt in range(_MAX_ATTEMPTS):
         response = llm.complete(_SYSTEM_PROMPT, user_prompt, max_tokens=1024)
         try:
-            return JDAnalysis.model_validate_json(response)
+            return JDAnalysis.model_validate_json(strip_markdown_json_fence(response))
         except (json.JSONDecodeError, ValueError) as exc:
             last_error = exc
             continue

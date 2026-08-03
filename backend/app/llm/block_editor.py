@@ -37,7 +37,7 @@ from pydantic import BaseModel
 from app.jd.analyzer import JDAnalysis
 from app.latex.json_model import TextBlock
 from app.latex.reassembler import unescape_latex
-from app.llm.client import LLMClient
+from app.llm.client import LLMClient, strip_markdown_json_fence
 from app.llm.prompts import build_block_prompt
 
 __all__ = ["BlockEditResult", "BlockEditError", "edit_block"]
@@ -101,7 +101,7 @@ def edit_block(block: TextBlock, jd: JDAnalysis, intensity: str, llm: LLMClient)
     for _attempt in range(_MAX_ATTEMPTS):
         response = llm.complete(system, user, max_tokens=1024)
         try:
-            data = json.loads(response)
+            data = json.loads(strip_markdown_json_fence(response))
             updated_text = data["updated_text"]
             reason = data["reason"]
         except (json.JSONDecodeError, ValueError, KeyError) as exc:

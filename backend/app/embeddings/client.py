@@ -57,3 +57,32 @@ class OpenAIEmbeddingClient:
     def embed(self, texts: list[str]) -> list[list[float]]:
         response = self._client.embeddings.create(model=self._model, input=texts)
         return [item.embedding for item in response.data]
+
+
+class OpenRouterEmbeddingClient:
+    """``EmbeddingClient`` implementation backed by OpenRouter's
+    OpenAI-compatible embeddings endpoint.
+
+    Only constructed when ``Settings.LLM_PROVIDER == "openrouter"``. Unlike
+    Groq/Anthropic (no embeddings API at all, handled by
+    ``get_embedding_client_dependency`` returning ``None``), OpenRouter does
+    proxy an embeddings endpoint, so section ranking works normally under
+    this provider rather than being skipped.
+    """
+
+    def __init__(self, model: str = "openai/text-embedding-3-small") -> None:
+        if settings.LLM_PROVIDER != "openrouter":
+            raise EmbeddingClientError(
+                "OpenRouterEmbeddingClient requires Settings.LLM_PROVIDER == "
+                f"'openrouter', got {settings.LLM_PROVIDER!r}"
+            )
+        from openai import OpenAI  # local import: optional dependency at runtime only
+
+        self._model = model
+        self._client = OpenAI(
+            api_key=settings.LLM_API_KEY, base_url="https://openrouter.ai/api/v1"
+        )
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        response = self._client.embeddings.create(model=self._model, input=texts)
+        return [item.embedding for item in response.data]

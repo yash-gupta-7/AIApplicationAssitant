@@ -28,6 +28,30 @@ class LLMClient(Protocol):
         ...
 
 
+def strip_markdown_json_fence(text: str) -> str:
+    """Strip a wrapping markdown code fence (```json ... ``` or ``` ... ```)
+    from an LLM response, if present, so JSON-parsing callers aren't broken
+    by it.
+
+    Found via live testing: some models (Claude in particular) wrap JSON
+    responses in a markdown fence even when the system prompt explicitly
+    says "respond with ONLY a JSON object and no other text" -- every
+    caller here that expects strict, directly-parseable JSON
+    (``app.jd.analyzer.analyze_jd``, ``app.llm.block_editor.edit_block``)
+    must apply this before parsing. A response with no fence is returned
+    unchanged (``.strip()`` only).
+    """
+    stripped = text.strip()
+    if not stripped.startswith("```"):
+        return stripped
+    first_newline = stripped.find("\n")
+    if first_newline != -1:
+        stripped = stripped[first_newline + 1 :]
+    if stripped.endswith("```"):
+        stripped = stripped[:-3]
+    return stripped.strip()
+
+
 def get_llm_client(settings: "Settings") -> LLMClient:
     """Construct the concrete ``LLMClient`` for ``settings.LLM_PROVIDER``.
 
@@ -49,5 +73,9 @@ def get_llm_client(settings: "Settings") -> LLMClient:
         from app.llm.groq_client import GroqClient
 
         return GroqClient(api_key=settings.LLM_API_KEY)
+    if settings.LLM_PROVIDER == "openrouter":
+        from app.llm.openrouter_client import OpenRouterClient
+
+        return OpenRouterClient(api_key=settings.LLM_API_KEY)
 
     raise ValueError(f"Unsupported LLM_PROVIDER: {settings.LLM_PROVIDER!r}")

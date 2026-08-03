@@ -156,3 +156,22 @@ def test_updated_text_newlines_are_collapsed_to_single_spaces() -> None:
     assert result.updated_text == (
         "Reduced API p95 latency by 40% using Python and Kubernetes."
     )
+
+
+def test_edit_block_strips_markdown_code_fence_from_response() -> None:
+    """Regression test for the same real production incident as
+    ``test_analyze_jd_strips_markdown_code_fence_from_response``: Claude
+    (via OpenRouter) wraps JSON responses in a markdown code fence even
+    when told not to, which broke this call site's strict ``json.loads``
+    too.
+    """
+    block = _bullet_block()
+    fenced_response = f"```json\n{CANNED_RESPONSE}\n```"
+    llm = FakeLLMClient([fenced_response])
+
+    result = edit_block(block, JD, "balanced", llm)
+
+    assert result.updated_text == (
+        "Reduced API p95 latency by 40% using Python and Kubernetes."
+    )
+    assert llm.call_count == 1

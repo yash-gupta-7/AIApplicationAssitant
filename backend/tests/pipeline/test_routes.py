@@ -537,3 +537,21 @@ def test_get_embedding_client_dependency_returns_none_for_non_openai_provider(
     monkeypatch.setattr(config_module.settings, "LLM_PROVIDER", "groq")
 
     assert get_embedding_client_dependency() is None
+
+
+def test_get_embedding_client_dependency_returns_openrouter_client_for_openrouter_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unlike Groq/Anthropic, OpenRouter proxies a real embeddings endpoint,
+    so section ranking should work normally (not degrade to ``None``) under
+    this provider.
+    """
+    import app.config as config_module
+    from app.embeddings.client import OpenRouterEmbeddingClient
+
+    monkeypatch.setattr(config_module.settings, "LLM_PROVIDER", "openrouter")
+    monkeypatch.setattr(config_module.settings, "LLM_API_KEY", "sk-or-test")
+
+    client = get_embedding_client_dependency()
+    assert isinstance(client, OpenRouterEmbeddingClient)
+    assert str(client._client.base_url).rstrip("/") == "https://openrouter.ai/api/v1"

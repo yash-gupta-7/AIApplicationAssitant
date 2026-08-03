@@ -74,3 +74,21 @@ def test_analyze_jd_raises_clear_error_after_second_failure() -> None:
         analyze_jd(JD_TEXT, llm)
 
     assert llm.call_count == 2
+
+
+def test_analyze_jd_strips_markdown_code_fence_from_response() -> None:
+    """Regression test for a real production incident: Claude (via
+    OpenRouter) wrapped its JSON response in a markdown code fence
+    (```json ... ```) despite the system prompt explicitly saying "respond
+    with ONLY a JSON object and no other text", which broke strict JSON
+    parsing and crashed every tailoring run on the very first pipeline
+    step.
+    """
+    fenced_response = f"```json\n{VALID_RESPONSE}\n```"
+    llm = FakeLLMClient([fenced_response])
+
+    result = analyze_jd(JD_TEXT, llm)
+
+    assert isinstance(result, JDAnalysis)
+    assert result.seniority == "Senior"
+    assert llm.call_count == 1

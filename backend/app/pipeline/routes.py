@@ -48,7 +48,12 @@ from app.db.models import (
     User,
 )
 from app.db.session import get_db
-from app.embeddings.client import EmbeddingClient, EmbeddingClientError, OpenAIEmbeddingClient
+from app.embeddings.client import (
+    EmbeddingClient,
+    EmbeddingClientError,
+    OpenAIEmbeddingClient,
+    OpenRouterEmbeddingClient,
+)
 from app.jd.extractors import JDExtractionError, extract_text
 from app.llm.client import LLMClient, get_llm_client
 from app.pipeline.orchestrator import (
@@ -113,11 +118,12 @@ def get_embedding_client_dependency() -> EmbeddingClient | None:
     """Construct the real, provider-backed ``EmbeddingClient`` for production
     use, or ``None`` when the configured provider has no embeddings support.
 
-    ``OpenAIEmbeddingClient`` is the only ``EmbeddingClient`` implementation
-    that exists today -- there is no embeddings-provider factory analogous to
-    ``get_llm_client``. Providers without an embeddings API (Anthropic, Groq)
-    have no working embedding client at all: ``OpenAIEmbeddingClient.__init__``
-    raises ``EmbeddingClientError`` in that case.
+    ``OpenAIEmbeddingClient``/``OpenRouterEmbeddingClient`` are the only
+    ``EmbeddingClient`` implementations that exist today -- there is no
+    embeddings-provider factory analogous to ``get_llm_client``. Providers
+    without an embeddings API at all (Anthropic, Groq) have no working
+    embedding client: both classes' ``__init__`` raises
+    ``EmbeddingClientError`` when the configured provider doesn't match.
 
     Section ranking is the only consumer of embeddings, and per
     ``app.pipeline.orchestrator``'s own docstring, ranking only decides
@@ -126,10 +132,12 @@ def get_embedding_client_dependency() -> EmbeddingClient | None:
     of raising, and ``run_tailoring`` skips ranking (falls back to each
     resume's natural section order) when ``PipelineDeps.embed`` is ``None``.
     """
-    try:
-        return OpenAIEmbeddingClient()
-    except EmbeddingClientError:
-        return None
+    for client_cls in (OpenAIEmbeddingClient, OpenRouterEmbeddingClient):
+        try:
+            return client_cls()
+        except EmbeddingClientError:
+            continue
+    return None
 
 
 def save_report(db: Session, tailoring_run_id: str, kind: ReportKind, payload: dict) -> Report:
