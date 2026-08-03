@@ -65,10 +65,10 @@ async function setUpReviewPage(page: import("@playwright/test").Page): Promise<s
   await page.getByTestId("intensity-select").selectOption("balanced");
   await page.getByTestId("tailor-submit").click();
 
-  await expect(page).toHaveURL(/\/tailor\/.+\/review/, { timeout: 30_000 });
+  await expect(page).toHaveURL(/\/tailor\/runs\/.+\/review/, { timeout: 30_000 });
 
   const url = new URL(page.url());
-  const match = url.pathname.match(/\/tailor\/([^/]+)\/review/);
+  const match = url.pathname.match(/\/tailor\/runs\/([^/]+)\/review/);
   expect(match).not.toBeNull();
   return match![1];
 }

@@ -139,7 +139,7 @@ export default function TailorPage() {
         return;
       }
 
-      router.push(`/tailor/${runId}/review`);
+      router.push(`/tailor/runs/${runId}/review`);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         clearToken();

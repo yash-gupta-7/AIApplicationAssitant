@@ -84,7 +84,7 @@ test("user configures JD, locks a section, and starts a run", async ({ page }) =
   // Submit and expect navigation to the (future) review page once the run
   // completes.
   await page.getByTestId("tailor-submit").click();
-  await expect(page).toHaveURL(/\/tailor\/.+\/review/, { timeout: 30_000 });
+  await expect(page).toHaveURL(/\/tailor\/runs\/.+\/review/, { timeout: 30_000 });
 });
 
 test("submitting without touching the intensity dropdown uses a valid default", async ({
@@ -115,5 +115,5 @@ test("submitting without touching the intensity dropdown uses a valid default", 
   // validation error (which would leave us on this page with a
   // `role="alert"` submit error and no navigation).
   await page.getByTestId("tailor-submit").click();
-  await expect(page).toHaveURL(/\/tailor\/.+\/review/, { timeout: 30_000 });
+  await expect(page).toHaveURL(/\/tailor\/runs\/.+\/review/, { timeout: 30_000 });
 });
