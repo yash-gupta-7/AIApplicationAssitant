@@ -92,7 +92,7 @@ from app.jd.analyzer import analyze_jd
 from app.quality.analyzer import QualityReport, analyze_quality
 from app.ranking.section_ranker import rank_sections
 from app.resumes.storage import ResumeStorage
-from app.validation.validator import validate_edit, validate_resume
+from app.validation.validator import build_resume_vocabulary, validate_edit, validate_resume
 
 __all__ = [
     "PipelineDeps",
@@ -361,6 +361,13 @@ def run_tailoring(
     accepted: list[BlockEditResult] = []
     rejected_edits: list[str] = []
 
+    # Computed once per run, not per block: a word is licensed if it
+    # traces back to ANY block in the original resume, not just the one
+    # being edited (see `build_resume_vocabulary`'s docstring for why --
+    # found via live testing that models naturally reuse a resume's own
+    # established vocabulary across bullets when tailoring).
+    resume_vocabulary = build_resume_vocabulary(original)
+
     for section in _ordered_sections(original, [r.section_name for r in ranked]):
         for block in section.blocks:
             if not _is_eligible(section.name, block, locked_block_ids):
@@ -371,7 +378,7 @@ def run_tailoring(
                 rejected_edits.append(f"{block.id}: LLM edit failed: {exc}")
                 continue
 
-            verdict = validate_edit(block, result)
+            verdict = validate_edit(block, result, resume_vocabulary)
             if not verdict.passed:
                 rejected_edits.append(f"{block.id}: {'; '.join(verdict.violations)}")
                 continue

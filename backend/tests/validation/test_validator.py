@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from app.latex.json_model import ResumeJSON, ResumeSection, TextBlock
 from app.llm.block_editor import BlockEditResult
-from app.validation.validator import validate_edit, validate_resume
+from app.validation.validator import build_resume_vocabulary, validate_edit, validate_resume
 
 
 def make_block(
@@ -409,3 +409,92 @@ def test_singular_normalization_does_not_break_stopwords_ending_in_bare_s() -> N
     validation = validate_edit(original, result)
 
     assert validation.passed is True, validation.violations
+
+
+# --- whole-resume vocabulary widening -------------------------------------
+#
+# Found via live testing: a real model naturally reuses a resume's own
+# established vocabulary across bullets when tailoring (e.g. "distributed"
+# already used in one Experience bullet, applied to a Projects bullet being
+# reworded) -- rejecting that as fabrication because it wasn't in THIS
+# block's own original text was too strict. `resume_vocabulary` widens
+# `validate_edit`'s allowlist to the whole resume; omitting it preserves
+# the original per-block-only behavior.
+
+
+def test_build_resume_vocabulary_aggregates_across_all_sections_and_blocks() -> None:
+    resume = make_resume(
+        [
+            ResumeSection(
+                name="Experience",
+                blocks=[make_block("Designed a distributed job-scheduling service.")],
+            ),
+            ResumeSection(
+                name="Projects",
+                blocks=[make_block("Built a personal budgeting app.")],
+            ),
+        ]
+    )
+
+    vocabulary = build_resume_vocabulary(resume)
+
+    assert "distributed" in vocabulary
+    assert "budgeting" in vocabulary
+
+
+def test_validate_edit_allows_word_traceable_to_a_different_block_via_resume_vocabulary() -> None:
+    """The core fix: "distributed" never appears in THIS block's own
+    original text, but does appear elsewhere in the resume, so passing
+    `resume_vocabulary` must allow it -- and omitting it must still reject
+    it (proving the widening, not some unrelated change, is what allows it).
+    """
+    original = make_block(
+        "Built a personal budgeting app.", block_id="Projects[0].blocks[0]"
+    )
+    result = make_result(
+        original, "Built a distributed personal budgeting app."
+    )
+    resume_vocabulary = {"distributed"}  # as if licensed by another block
+
+    without_resume_vocab = validate_edit(original, result)
+    assert without_resume_vocab.passed is False
+
+    with_resume_vocab = validate_edit(original, result, resume_vocabulary)
+    assert with_resume_vocab.passed is True, with_resume_vocab.violations
+
+
+def test_validate_edit_still_rejects_word_absent_from_entire_resume() -> None:
+    """The widening is not a blanket exemption: a word absent from both
+    this block's text AND the wider resume vocabulary must still be
+    rejected.
+    """
+    original = make_block(
+        "Built a personal budgeting app.", block_id="Projects[0].blocks[0]"
+    )
+    result = make_result(original, "Built a Kubernetes-based budgeting app.")
+    resume_vocabulary = {"distributed"}  # does not license "Kubernetes"
+
+    validation = validate_edit(original, result, resume_vocabulary)
+
+    assert validation.passed is False
+    assert any("Kubernetes" in v for v in validation.violations)
+
+
+def test_validate_edit_does_not_widen_number_traceability_via_resume_vocabulary() -> None:
+    """Numbers are deliberately excluded from the whole-resume widening: a
+    metric must still trace back to THIS block's own text, never merely to
+    some other number appearing anywhere else in the resume, since a
+    number is tied to the specific claim it was measured against.
+    """
+    original = make_block(
+        "Built a personal budgeting app.", block_id="Projects[0].blocks[0]"
+    )
+    result = make_result(original, "Built a budgeting app used by 50 teams.")
+    # "50" is real elsewhere in the resume (e.g. team size in Experience),
+    # but that must not license attaching it to an unrelated new claim here.
+    resume_vocabulary = {"team"}
+
+    validation = validate_edit(original, result, resume_vocabulary)
+
+    assert validation.passed is False
+    assert any("50" in v for v in validation.violations)

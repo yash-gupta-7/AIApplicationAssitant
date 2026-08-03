@@ -6,13 +6,19 @@ Two entry points:
   ``BlockEditResult`` an LLM produced for it and rejects the edit if the
   new text introduces any *claim* -- a proper noun, a skill/technology
   term, a spelled-out or numeric magnitude, or any other word -- that
-  cannot be traced back to the original block. This is an allowlist, not a
-  blocklist: only material already present in the original may appear in
-  the rewrite. The only words exempt from that requirement are ordinary
+  cannot be traced back to the original block, OR (if the caller passes
+  ``resume_vocabulary``, see :func:`build_resume_vocabulary`) to anywhere
+  else in the original resume. This is an allowlist, not a blocklist: only
+  material already present in the original resume may appear in the
+  rewrite. The only words exempt from that requirement are ordinary
   English connectors and the common resume verbs an LLM swaps in when
   rephrasing (``_STOPWORDS``); everything else -- however it is
   capitalized, however common the underlying technology -- must trace back
-  to the original text.
+  to the original text. Numbers are the one exception to the whole-resume
+  widening: a number must still trace back to *this block's own* original
+  text and the same surrounding claim, never merely to some other number
+  appearing anywhere in the resume (see ``build_resume_vocabulary``'s
+  docstring for why).
 * :func:`validate_resume` compares the whole resume before/after and
   rejects removed sections, removed blocks, excessive length loss,
   mutated contact information, and any edit at all to
@@ -402,6 +408,31 @@ def _vocabulary(text: str) -> set[str]:
     return {_singular(w.lower()) for w in _words(text)}
 
 
+def build_resume_vocabulary(resume: ResumeJSON) -> set[str]:
+    """The union of every block's vocabulary across the whole resume.
+
+    Passed into :func:`validate_edit` as ``resume_vocabulary`` so a word is
+    licensed if it's traceable to *any* block in the original resume, not
+    only the specific block being edited -- e.g. "distributed" already
+    appearing in one Experience bullet licenses its use in a Projects
+    bullet that's being reworded to also say "distributed", even though
+    that exact word never appeared in the Projects bullet's own original
+    text. This is a deliberate widening (found via live testing: models
+    naturally reuse a resume's own established vocabulary across bullets
+    when tailoring, and per-block-only traceability rejected that as
+    fabrication even though the word is genuinely, verifiably true of the
+    candidate). Numbers are NOT widened this way -- see
+    :func:`validate_edit`; a metric is tied to the specific claim it was
+    measured against, and reusing one resume-wide would let a number
+    licensed for one fact silently attach to an unrelated one.
+    """
+    vocabulary: set[str] = set()
+    for section in resume.sections:
+        for block in section.blocks:
+            vocabulary |= _vocabulary(_normalize_original(block.text))
+    return vocabulary
+
+
 # Grammatical remnants left over when an apostrophe-joined word is split on
 # `'` (e.g. "company's" -> "company", "s"): these carry no claim content of
 # their own, so a split part matching one of these is always allowed rather
@@ -487,12 +518,23 @@ def _number_contexts(text: str) -> dict[str, list[set[str]]]:
     return contexts
 
 
-def validate_edit(original: TextBlock, result: BlockEditResult) -> ValidationResult:
+def validate_edit(
+    original: TextBlock,
+    result: BlockEditResult,
+    resume_vocabulary: set[str] | None = None,
+) -> ValidationResult:
     """Reject ``result`` if it fabricates anything absent from ``original``.
 
     ``original.text`` is LaTeX-shaped and ``result.updated_text`` is plain
     (Task 15's contract), so the two sides are normalized differently --
     see the module docstring's escaping contract.
+
+    ``resume_vocabulary`` (see :func:`build_resume_vocabulary`) widens
+    which words count as traceable: a claim word is allowed if it traces
+    back to *this block's* original text OR to anywhere else in the
+    original resume. Omitting it (the default) checks only this block's
+    own text, as before. Numbers are never widened this way -- only
+    ``allowed_words``, not ``allowed_numbers``/number-context binding.
     """
     violations: list[str] = []
 
@@ -533,7 +575,7 @@ def validate_edit(original: TextBlock, result: BlockEditResult) -> ValidationRes
         violations.append(f"Block {original.id!r} was emptied by the edit.")
         return ValidationResult(passed=False, violations=violations)
 
-    allowed_words = _vocabulary(original_plain)
+    allowed_words = _vocabulary(original_plain) | (resume_vocabulary or set())
     allowed_numbers = _numbers(original_plain)
     original_number_contexts = _number_contexts(original_plain)
 
