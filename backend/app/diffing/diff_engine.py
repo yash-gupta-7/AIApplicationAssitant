@@ -34,6 +34,7 @@ from typing import Literal
 
 from pydantic import BaseModel
 
+from app.latex.reassembler import unescape_latex
 from app.llm.block_editor import BlockEditResult
 
 __all__ = ["DiffToken", "ChangeReportEntry", "ChangeReport", "build_word_diff", "build_change_report"]
@@ -104,6 +105,12 @@ def build_change_report(edits: list[BlockEditResult]) -> ChangeReport:
     LLM's stated ``reason``, and the word diff between ``original_text``
     and ``updated_text`` (via ``build_word_diff``) -- populated even for
     unchanged/locked edits (as all-``equal`` tokens), never omitted.
+
+    ``original_text`` is LaTeX-shaped (``40\\%``) while ``updated_text`` is
+    plain (``40%``) -- see ``app.llm.block_editor``'s escaping contract. Left
+    as-is, every escaped character in an otherwise-untouched sentence would
+    diff as a spurious delete+insert pair. So the original is run through
+    ``unescape_latex`` first, making the comparison plain-vs-plain.
     """
     return [
         ChangeReportEntry(
@@ -111,7 +118,7 @@ def build_change_report(edits: list[BlockEditResult]) -> ChangeReport:
             original=edit.original_text,
             updated=edit.updated_text,
             reason=edit.reason,
-            word_diff=build_word_diff(edit.original_text, edit.updated_text),
+            word_diff=build_word_diff(unescape_latex(edit.original_text), edit.updated_text),
         )
         for edit in edits
     ]

@@ -131,3 +131,28 @@ def test_edit_block_raises_block_edit_error_after_exhausting_retries() -> None:
         edit_block(block, JD, "balanced", llm)
 
     assert llm.call_count == 2
+
+
+def test_updated_text_newlines_are_collapsed_to_single_spaces() -> None:
+    """An LLM that wraps its answer across lines must not leave newlines in
+    ``updated_text``.
+
+    ``app.latex.json_model._plain_item_span`` ends a plain ``\\item`` block
+    at the first newline, so a newline that survived into the patched
+    ``.tex`` would silently truncate that block's text in the reparsed model
+    the orchestrator persists as ``json_snapshot``.
+    """
+    block = _bullet_block()
+    llm = FakeLLMClient(
+        [
+            '{"updated_text": "Reduced API p95 latency by 40%\\n  using Python\\nand '
+            'Kubernetes.", "reason": "Wrapped across lines."}'
+        ]
+    )
+
+    result = edit_block(block, JD, "balanced", llm)
+
+    assert "\n" not in result.updated_text
+    assert result.updated_text == (
+        "Reduced API p95 latency by 40% using Python and Kubernetes."
+    )

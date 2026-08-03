@@ -82,3 +82,23 @@ def test_build_change_report_includes_reason_for_every_edit() -> None:
     assert second.block_id == "exp-1"
     assert len(second.word_diff) > 0
     assert all(t.op == "equal" for t in second.word_diff)
+
+
+def test_change_report_diff_ignores_latex_escaping_noise() -> None:
+    """``original_text`` is LaTeX-shaped and ``updated_text`` is plain, so
+    the diff must unescape the original first -- otherwise ``40\\%`` vs
+    ``40%`` shows up as a spurious delete+insert pair even though nothing
+    about that word changed.
+    """
+    edits = [
+        BlockEditResult(
+            block_id="Experience[0].blocks[0]",
+            original_text="Cut costs by 40\\% for R\\&D and user\\_id lookups.",
+            updated_text="Cut costs by 40% for R&D and user_id lookups.",
+            reason="No wording change; escaping differs only.",
+        )
+    ]
+
+    report = build_change_report(edits)
+
+    assert all(token.op == "equal" for token in report[0].word_diff)

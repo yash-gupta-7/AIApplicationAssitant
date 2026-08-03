@@ -13,7 +13,10 @@
  *     a "Restore" button wired to `POST
  *     /resumes/{id}/versions/{version_id}/restore` (Task 5). Restoring
  *     creates a new version and this page reloads the list so the new
- *     version shows up immediately.
+ *     version shows up immediately. Each row also links to
+ *     `/tailor/{version_id}` -- this is the only inbound link to the
+ *     tailoring page anywhere in the app, so without it that page is
+ *     reachable only by typing its URL.
  *   - A compare picker: two `<select>`s populated from the same version
  *     list, a "Compare" button that calls `GET
  *     /resumes/{id}/versions/{v1}/compare/{v2}` (this task), and the
@@ -22,6 +25,7 @@
  */
 
 import { useCallback, useEffect, useState } from "react";
+import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import DiffViewer from "@/components/DiffViewer";
 import {
@@ -168,14 +172,23 @@ export default function ResumeVersionsPage() {
                     <td className="py-2">v{version.version_number}</td>
                     <td className="py-2">{new Date(version.created_at).toLocaleString()}</td>
                     <td className="py-2">
-                      <button
-                        onClick={() => handleRestore(version.id)}
-                        disabled={restoringId === version.id}
-                        className="text-sm underline disabled:opacity-50"
-                        data-testid={`restore-button-${version.version_number}`}
-                      >
-                        {restoringId === version.id ? "Restoring..." : "Restore"}
-                      </button>
+                      <div className="flex items-center gap-4">
+                        <Link
+                          href={`/tailor/${version.id}`}
+                          className="text-sm underline"
+                          data-testid={`tailor-link-${version.version_number}`}
+                        >
+                          Tailor
+                        </Link>
+                        <button
+                          onClick={() => handleRestore(version.id)}
+                          disabled={restoringId === version.id}
+                          className="text-sm underline disabled:opacity-50"
+                          data-testid={`restore-button-${version.version_number}`}
+                        >
+                          {restoringId === version.id ? "Restoring..." : "Restore"}
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 ))}

@@ -72,6 +72,19 @@ SAFE_EDITS: dict[str, tuple[str, str]] = {
     ),
 }
 
+# `nightly batch` is present in `SAFE_EDITS` but is never actually sent to
+# the LLM: its source text is
+# `Cut nightly batch runtime from $O(n^2)$ to $O(n \\log n)$ ...`, which
+# contains LaTeX command markup (`\\log`), and the orchestrator marks any
+# such block ineligible (see `contains_latex_command` and the orchestrator
+# module docstring). Assertions about how many edits a run produced count
+# `EDITABLE_SAFE_EDITS`, not `SAFE_EDITS`.
+INELIGIBLE_EDIT_KEYS = frozenset({"nightly batch"})
+
+EDITABLE_SAFE_EDITS = {
+    key: value for key, value in SAFE_EDITS.items() if key not in INELIGIBLE_EDIT_KEYS
+}
+
 FABRICATED_EDIT = (
     "Improved API p95 latency by 40% using Kubernetes and Terraform.",
     "Aligned with the JD's infrastructure stack.",
@@ -238,9 +251,9 @@ def test_run_tailoring_end_to_end_with_fakes(resume_version, storage, original, 
 
     assert result.rejected_edits == []
     # Every safe edit was accepted: one change-report entry each.
-    assert len(result.change_report) == len(SAFE_EDITS)
+    assert len(result.change_report) == len(EDITABLE_SAFE_EDITS)
     assert {entry.block_id for entry in result.change_report} == {
-        block_id_containing(original, key) for key in SAFE_EDITS
+        block_id_containing(original, key) for key in EDITABLE_SAFE_EDITS
     }
     for entry in result.change_report:
         assert entry.reason
@@ -314,7 +327,7 @@ def test_run_tailoring_rejects_and_reports_fabricated_edit(
     # ...and the other edits still went through.
     report_ids = {entry.block_id for entry in result.change_report}
     assert fabricated_id not in report_ids
-    assert len(report_ids) == len(SAFE_EDITS) - 1
+    assert len(report_ids) == len(EDITABLE_SAFE_EDITS) - 1
     for block_id in report_ids:
         assert new_blocks[block_id].text != old_blocks[block_id].text
 
@@ -333,7 +346,7 @@ def test_run_tailoring_skips_locked_blocks(resume_version, storage, original, tm
 
     assert result.rejected_edits == []
     assert locked_id not in {entry.block_id for entry in result.change_report}
-    assert len(result.change_report) == len(SAFE_EDITS) - 1
+    assert len(result.change_report) == len(EDITABLE_SAFE_EDITS) - 1
 
     new_blocks = blocks_by_id(result.new_resume_json)
     assert new_blocks[locked_id].text == blocks_by_id(original)[locked_id].text
@@ -406,7 +419,7 @@ def test_run_tailoring_reports_block_edit_error_without_derailing_other_blocks(
 
     report_ids = {entry.block_id for entry in result.change_report}
     assert failing_id not in report_ids
-    assert len(report_ids) == len(SAFE_EDITS) - 1
+    assert len(report_ids) == len(EDITABLE_SAFE_EDITS) - 1
     for block_id in report_ids:
         assert new_blocks[block_id].text != old_blocks[block_id].text
 
@@ -435,7 +448,7 @@ def test_run_tailoring_uses_json_snapshot_when_present(resume_version, original,
     )
 
     assert result.rejected_edits == []
-    assert len(result.change_report) == len(SAFE_EDITS)
+    assert len(result.change_report) == len(EDITABLE_SAFE_EDITS)
 
 
 def test_run_tailoring_snapshot_locked_flag_is_enforced_and_survives_the_run(
@@ -475,7 +488,7 @@ def test_run_tailoring_snapshot_locked_flag_is_enforced_and_survives_the_run(
 
     assert result.rejected_edits == []
     assert locked_id not in {entry.block_id for entry in result.change_report}
-    assert len(result.change_report) == len(SAFE_EDITS) - 1
+    assert len(result.change_report) == len(EDITABLE_SAFE_EDITS) - 1
     # Never sent to the LLM at all.
     assert not any("billing" in prompt for prompt in llm.edited_texts)
 
@@ -483,3 +496,71 @@ def test_run_tailoring_snapshot_locked_flag_is_enforced_and_survives_the_run(
     assert new_blocks[locked_id].text == blocks_by_id(original)[locked_id].text
     # The `locked` flag itself survives the reparse-from-patched_tex step.
     assert new_blocks[locked_id].locked is True
+
+
+MARKUP_TEX = r"""\documentclass[11pt,letterpaper]{article}
+\begin{document}
+
+\section*{Experience}
+\textbf{Platform Engineer}, Globex \hfill 2021--Present
+\begin{itemize}
+  \item Owned the deployment pipeline and reduced release lead time for the platform team.
+  \item Ran \textbf{Kubernetes} clusters and tuned autoscaling for the platform team.
+\end{itemize}
+
+\end{document}
+"""
+
+MARKUP_EDITS: dict[str, tuple[str, str]] = {
+    "deployment pipeline": (
+        "Reduced release lead time for the platform team and owned the deployment pipeline.",
+        "Led with the delivery-speed impact the JD asks for.",
+    ),
+}
+
+
+def test_block_containing_latex_command_is_ineligible_and_never_sent_to_the_llm(tmp_path):
+    """A bullet whose source text carries LaTeX command markup (here
+    ``\\textbf{Kubernetes}``) is structurally ineligible: the LLM is never
+    asked about it, no edit is staged for it, and no violation is recorded
+    -- while the plain bullet next to it is tailored normally.
+
+    Guards the I2 fix: the block editor's plain-text round-trip cannot
+    preserve command markup, so such blocks are skipped rather than
+    silently stripped of their formatting. See the orchestrator module
+    docstring.
+    """
+    llm = FakeLLMClient(MARKUP_EDITS)
+    version = ResumeVersion(
+        id="version-markup",
+        master_resume_id="master-1",
+        version_number=1,
+        tex_storage_key="user/master-1/v1.tex",
+        json_snapshot={},
+    )
+    storage = FakeStorage({"user/master-1/v1.tex": MARKUP_TEX.encode("utf-8")})
+
+    original_model = to_resume_json(parse_tex(MARKUP_TEX), MARKUP_TEX)
+    markup_id = block_id_containing(original_model, "Kubernetes")
+    plain_id = block_id_containing(original_model, "deployment pipeline")
+
+    result = run_tailoring(
+        resume_version=version,
+        jd_text=JD_TEXT,
+        intensity="balanced",
+        locked_block_ids=set(),
+        deps=deps_for(llm, storage, tmp_path),
+    )
+
+    # The markup block was never sent to the LLM: zero block-edit calls
+    # mention it. (`edited_texts` records one entry per block-edit call;
+    # the JD-analysis call is excluded from it.)
+    assert len([p for p in llm.edited_texts if "Kubernetes" in p]) == 0
+    # ...and it was skipped structurally, not rejected after the fact.
+    assert result.rejected_edits == []
+    assert markup_id not in {entry.block_id for entry in result.change_report}
+    # Its text is untouched, markup and all.
+    assert "\\textbf{Kubernetes}" in result.patched_tex
+
+    # The plain bullet beside it was tailored normally.
+    assert [entry.block_id for entry in result.change_report] == [plain_id]

@@ -31,6 +31,31 @@ skipped structurally rather than being sent out and rejected afterwards.
 Education/Certifications are skipped wholesale for the same reason
 ``app.validation.validator`` re-checks them: they are never eligible.
 
+A block whose raw ``.text`` contains a LaTeX *command* (``\\textbf{...}``,
+``\\href{...}{...}``, ``\\emph{...}`` -- as opposed to a mere escape
+sequence like ``\\%``) is also ineligible. This is a deliberate, documented
+trade-off, not an oversight: ``app.llm.block_editor`` only unescapes escape
+sequences before prompting, so command markup would reach the LLM as
+literal text while the prompt instructs it to return no LaTeX at all. The
+LLM then either strips the markup (formatting silently lost) or returns it
+and ``escape_latex_strict`` mangles it on the way back in -- and neither
+outcome records a validation violation. Skipping the block fails safe: a
+bullet with bold keywords or a link keeps its original wording *and* its
+formatting, at the cost of not being tailored. Preserving markup across an
+edit (rather than avoiding the block) is the real fix and is deliberately
+out of scope here.
+
+Known limitations
+-----------------
+* The command-syntax exclusion above is conservative: it costs tailoring on
+  bullets that use inline formatting, which on some resumes is most of them.
+* ``app.validation.validator``'s fabrication check treats LaTeX/math
+  fragments in an LLM response (e.g. ``\\log``) as unsupported new content,
+  so such an edit is rejected rather than silently accepted -- fail-safe,
+  but a false positive.
+* Tailoring runs synchronously inside the HTTP request (see
+  ``app.pipeline.routes``); a background queue is the natural follow-up.
+
 Ranking
 -------
 ``rank_sections`` decides the *order* sections are processed in (most
@@ -41,6 +66,7 @@ every run regardless of its section's score.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -63,7 +89,13 @@ from app.ranking.section_ranker import rank_sections
 from app.resumes.storage import ResumeStorage
 from app.validation.validator import validate_edit, validate_resume
 
-__all__ = ["PipelineDeps", "TailoringResult", "run_tailoring", "load_resume_json"]
+__all__ = [
+    "PipelineDeps",
+    "TailoringResult",
+    "run_tailoring",
+    "load_resume_json",
+    "contains_latex_command",
+]
 
 # Block kinds the LLM is allowed to rewrite. See the module docstring.
 EDITABLE_KINDS = frozenset({"summary", "bullet", "project_description"})
@@ -73,6 +105,34 @@ EDITABLE_KINDS = frozenset({"summary", "bullet", "project_description"})
 # these blocks are never sent to an LLM at all, and re-checked there as a
 # safety net.
 UNEDITABLE_SECTIONS = frozenset({"education", "certifications", "certification"})
+
+# A backslash followed by letters -- i.e. a LaTeX *command* (``\textbf``,
+# ``\href``, ``\emph``). Single-character escapes (``\%``, ``\&``, ``\_``,
+# ``\{`` ...) deliberately do not match: those round-trip cleanly through
+# ``unescape_latex``/``escape_latex_strict`` and are safe to edit.
+_LATEX_COMMAND_RE = re.compile(r"\\[a-zA-Z]+")
+
+# ...except these three, which are ``escape_latex_strict``'s command-form
+# spellings of the plain characters ``\``, ``~`` and ``^``. They are escapes
+# wearing a command's clothes, so they must not make a block ineligible.
+_ESCAPE_COMMAND_FORMS = (
+    "\\textbackslash{}",
+    "\\textasciitilde{}",
+    "\\textasciicircum{}",
+)
+
+
+def contains_latex_command(text: str) -> bool:
+    """True if ``text`` contains LaTeX command markup (not just escapes).
+
+    See the module docstring: blocks carrying command markup are excluded
+    from editing, because the block editor's prompt round-trip cannot
+    preserve it.
+    """
+    stripped = text
+    for form in _ESCAPE_COMMAND_FORMS:
+        stripped = stripped.replace(form, "")
+    return _LATEX_COMMAND_RE.search(stripped) is not None
 
 
 @dataclass
@@ -97,6 +157,13 @@ class TailoringResult(BaseModel):
     ``pdf_bytes`` is ``None`` when compilation failed or was skipped;
     ``compile_log`` says which, and carries ``pdflatex``'s output so a
     failure is diagnosable without re-running the pipeline.
+
+    ``resume_validation_failed`` distinguishes the whole-document validation
+    failure (every edit discarded, ``patched_tex`` identical to the input)
+    from an ordinary run that simply accepted zero edits -- both have an
+    empty ``change_report``, but only the former is a *failure* the caller
+    should surface as such instead of persisting a byte-identical new
+    version and reporting success. See ``app.pipeline.routes``.
     """
 
     new_resume_json: ResumeJSON
@@ -108,6 +175,7 @@ class TailoringResult(BaseModel):
     ats_report: ATSReport | None = None
     quality_report: QualityReport | None = None
     linkedin_message: str | None = None
+    resume_validation_failed: bool = False
 
 
 def load_resume_json(version: ResumeVersion, storage: ResumeStorage) -> ResumeJSON:
@@ -145,6 +213,8 @@ def _is_eligible(section_name: str, block, locked_block_ids: set[str]) -> bool:
     if section_name.strip().lower() in UNEDITABLE_SECTIONS:
         return False
     if block.kind not in EDITABLE_KINDS:
+        return False
+    if contains_latex_command(block.text):
         return False
     return not (block.locked or block.id in locked_block_ids)
 
@@ -274,6 +344,7 @@ def run_tailoring(
                 "resume-level validation failed: " + "; ".join(resume_verdict.violations)
             ],
             compile_log="skipped: resume-level validation failed, no edits applied",
+            resume_validation_failed=True,
         )
 
     patched_tex = reassemble(original, staged)

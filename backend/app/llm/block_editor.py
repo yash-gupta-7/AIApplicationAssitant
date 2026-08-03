@@ -108,6 +108,16 @@ def edit_block(block: TextBlock, jd: JDAnalysis, intensity: str, llm: LLMClient)
             last_error = exc
             continue
 
+        # Collapse any embedded newlines / runs of whitespace into single
+        # spaces. A newline in ``updated_text`` survives ``reassemble`` into
+        # the patched ``.tex`` harmlessly, but the orchestrator's post-edit
+        # reparse uses ``app.latex.json_model._plain_item_span``, which ends a
+        # plain ``\item`` block at the first newline -- so the block's text in
+        # the persisted ``json_snapshot`` would be silently truncated and the
+        # next run's validation/compare logic would work off that truncation.
+        # Whitespace collapsing is lossless for the prose these blocks hold.
+        updated_text = " ".join(str(updated_text).split())
+
         return BlockEditResult(
             original_text=block.text,
             updated_text=updated_text,

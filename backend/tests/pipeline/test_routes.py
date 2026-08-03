@@ -317,3 +317,68 @@ def test_tailor_endpoint_requires_jd_text_or_file(client: TestClient) -> None:
         data={"intensity": "balanced", "locked_block_ids": ""},
     )
     assert response.status_code == 422
+
+
+def test_resume_level_validation_failure_is_reported_as_failed_with_no_new_version(
+    client: TestClient, session_factory, monkeypatch
+) -> None:
+    """When whole-document validation fails, every edit is discarded and the
+    pipeline returns the *original* resume unchanged.
+
+    Persisting a byte-identical new ``ResumeVersion`` and reporting
+    ``complete`` would show the user a green "done" plus a spurious version
+    for a run that achieved nothing, with the real reason buried in
+    ``rejected_edits``. The run must be ``failed``, with no new version.
+    """
+    from app.pipeline import routes as pipeline_routes
+
+    real_run_tailoring = pipeline_routes.run_tailoring
+
+    def failing_run_tailoring(*args, **kwargs):
+        result = real_run_tailoring(*args, **kwargs)
+        return result.model_copy(
+            update={
+                "resume_validation_failed": True,
+                "change_report": [],
+                "rejected_edits": ["resume-level validation failed: word count too low"],
+            }
+        )
+
+    monkeypatch.setattr(pipeline_routes, "run_tailoring", failing_run_tailoring)
+
+    token = _signup_and_get_token(client)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    upload_response = client.post(
+        "/resumes",
+        headers=headers,
+        data={"name": "My Resume"},
+        files={
+            "file": ("sample_resume.tex", FIXTURE_PATH.read_bytes(), "application/x-tex")
+        },
+    )
+    assert upload_response.status_code == 201, upload_response.text
+    master_resume_id = upload_response.json()["master_resume_id"]
+    versions_response = client.get(f"/resumes/{master_resume_id}/versions", headers=headers)
+    version_id = versions_response.json()[0]["id"]
+    version_count_before = len(versions_response.json())
+
+    tailor_response = client.post(
+        f"/resumes/{version_id}/tailor",
+        headers=headers,
+        data={"jd_text": JD_TEXT, "intensity": "balanced", "locked_block_ids": ""},
+    )
+    assert tailor_response.status_code == 201, tailor_response.text
+    run_id = tailor_response.json()["run_id"]
+
+    run_payload = client.get(f"/runs/{run_id}", headers=headers).json()
+    assert run_payload["status"] == "failed"
+    assert run_payload["new_version_id"] is None
+    # The reason is still retrievable from the persisted diff report.
+    assert run_payload["rejected_edits"] == [
+        "resume-level validation failed: word count too low"
+    ]
+
+    # No spurious version row was created.
+    after = client.get(f"/resumes/{master_resume_id}/versions", headers=headers).json()
+    assert len(after) == version_count_before

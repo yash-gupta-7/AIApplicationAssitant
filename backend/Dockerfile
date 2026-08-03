@@ -30,4 +30,4 @@ EXPOSE 8000
 # Task 27 review). `depends_on: condition: service_healthy` on `db` in
 # docker-compose.yml already guarantees Postgres accepts connections by the
 # time this runs, so no wait-for-it polling is needed here.
-CMD ["sh", "-c", "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"]
+CMD ["sh", "-c", "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000"]

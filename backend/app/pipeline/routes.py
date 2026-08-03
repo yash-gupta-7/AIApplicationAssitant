@@ -6,6 +6,22 @@ request and returns only after it has completed (or failed) -- there is no
 background queue/worker. ``GET /runs/{run_id}`` exists purely so a client
 polling loop works unchanged if a queue is introduced later; today, by the
 time it is first called, the run it asks about has already finished.
+
+Known limitation: concurrency
+-----------------------------
+Because ``tailor_resume`` runs the entire pipeline inline, one tailoring
+request occupies its worker for the whole run -- several LLM round-trips per
+block plus two ``pdflatex`` passes, i.e. tens of seconds to minutes. Since
+the endpoint is a plain ``def`` (not ``async def``), FastAPI runs it in the
+threadpool rather than blocking the event loop outright, but the practical
+ceiling is still low: a handful of concurrent tailoring runs will exhaust
+the threadpool and starve every other request, and the client has no way to
+survive a disconnect or a deploy mid-run. A background job queue (Celery/RQ/
+arq + a worker process), with ``POST /tailor`` enqueueing and returning
+immediately and ``GET /runs/{run_id}`` reporting real progress, is the
+natural follow-up. It is explicitly out of scope for the MVP (see the
+spec's "Out of Scope" list), which is why the polling-shaped API above
+already exists: adopting a queue should not change the HTTP contract.
 """
 
 from __future__ import annotations
@@ -235,8 +251,20 @@ def tailor_resume(
                 hiring_manager_name=hiring_manager_name,
             )
 
-            new_version = create_version_from_pipeline_result(
-                db, storage, user, source_version, result
+            # A resume-level validation failure means every edit was
+            # discarded and `patched_tex` is byte-identical to the source
+            # version, so persisting a new ResumeVersion would add a
+            # meaningless duplicate to the user's history -- and reporting
+            # COMPLETE would show a green "done" for a run that produced
+            # nothing, burying the actual reason in `rejected_edits`. The
+            # diff report is still written so `GET /runs/{run_id}` can show
+            # why it failed.
+            new_version = (
+                None
+                if result.resume_validation_failed
+                else create_version_from_pipeline_result(
+                    db, storage, user, source_version, result
+                )
             )
 
             save_report(
@@ -275,8 +303,11 @@ def tailor_resume(
                     db, run.id, ReportKind.LINKEDIN, {"message": result.linkedin_message}
                 )
 
-            run.status = TailoringRunStatus.COMPLETE
-            run.output_version_id = new_version.id
+            if new_version is None:
+                run.status = TailoringRunStatus.FAILED
+            else:
+                run.status = TailoringRunStatus.COMPLETE
+                run.output_version_id = new_version.id
             db.commit()
     except Exception:
         # Covers failures both in the pipeline itself (``run_tailoring``) and
