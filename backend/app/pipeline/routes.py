@@ -86,30 +86,27 @@ def get_llm_client_dependency() -> LLMClient:
     return get_llm_client(settings)
 
 
-def get_embedding_client_dependency() -> EmbeddingClient:
+def get_embedding_client_dependency() -> EmbeddingClient | None:
     """Construct the real, provider-backed ``EmbeddingClient`` for production
-    use. See ``get_llm_client_dependency`` for why this is its own function.
+    use, or ``None`` when the configured provider has no embeddings support.
 
     ``OpenAIEmbeddingClient`` is the only ``EmbeddingClient`` implementation
     that exists today -- there is no embeddings-provider factory analogous to
-    ``get_llm_client`` (Task 12) elsewhere in the codebase. Under
-    ``LLM_PROVIDER=anthropic`` this endpoint therefore has no working
-    embedding provider at all: ``OpenAIEmbeddingClient.__init__`` raises
-    ``EmbeddingClientError``. Since this raise happens during FastAPI
-    dependency resolution, it fires before auth/ownership checks run, so
-    every call to this endpoint under an Anthropic configuration fails here.
-    Turning that into a clear 503 (below) is a stopgap, not a fix -- building
-    a real multi-provider embeddings factory is out of scope for this task
-    and left for whichever future task adds Anthropic-side embeddings
-    support (or a non-embedding-based ranking path).
+    ``get_llm_client``. Providers without an embeddings API (Anthropic, Groq)
+    have no working embedding client at all: ``OpenAIEmbeddingClient.__init__``
+    raises ``EmbeddingClientError`` in that case.
+
+    Section ranking is the only consumer of embeddings, and per
+    ``app.pipeline.orchestrator``'s own docstring, ranking only decides
+    *order*, never *whether* a block is edited -- so the tailoring run is not
+    aborted when embeddings aren't available. This returns ``None`` instead
+    of raising, and ``run_tailoring`` skips ranking (falls back to each
+    resume's natural section order) when ``PipelineDeps.embed`` is ``None``.
     """
     try:
         return OpenAIEmbeddingClient()
-    except EmbeddingClientError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Embeddings are not configured for the current LLM provider.",
-        ) from exc
+    except EmbeddingClientError:
+        return None
 
 
 def save_report(db: Session, tailoring_run_id: str, kind: ReportKind, payload: dict) -> Report:

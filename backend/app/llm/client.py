@@ -45,5 +45,9 @@ def get_llm_client(settings: "Settings") -> LLMClient:
         from app.llm.anthropic_client import AnthropicClient
 
         return AnthropicClient(api_key=settings.LLM_API_KEY)
+    if settings.LLM_PROVIDER == "groq":
+        from app.llm.groq_client import GroqClient
+
+        return GroqClient(api_key=settings.LLM_API_KEY)
 
     raise ValueError(f"Unsupported LLM_PROVIDER: {settings.LLM_PROVIDER!r}")

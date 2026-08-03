@@ -118,20 +118,40 @@ class FakeLLMClient:
     every call returns a non-JSON string instead of a canned response --
     used to force ``app.llm.block_editor.edit_block`` to exhaust its
     retries and raise ``BlockEditError`` for that one block.
+
+    ``raise_on_linkedin`` makes the LinkedIn-message system prompt raise a
+    generic (non-``LinkedInMessageError``) exception instead of returning a
+    response -- used to reproduce a real production incident: a raw
+    provider-SDK exception (e.g. ``openai.RateLimitError``) from
+    ``generate_linkedin_message``'s own ``llm.complete`` call must not
+    crash an otherwise-successful tailoring run.
     """
 
     def __init__(
         self,
         edits: dict[str, tuple[str, str]],
         unparseable: frozenset[str] = frozenset(),
+        raise_on_linkedin: bool = False,
     ) -> None:
         self._edits = edits
         self._unparseable = unparseable
+        self._raise_on_linkedin = raise_on_linkedin
         self.edited_texts: list[str] = []
 
     def complete(self, system: str, user: str, *, max_tokens: int) -> str:
         if "job description analyzer" in system:
             return JD_JSON
+        if "LinkedIn outreach message" in system:
+            if self._raise_on_linkedin:
+                raise RuntimeError("simulated provider-SDK failure (e.g. rate limit)")
+            return (
+                "Hi, I came across this role and was impressed by the team's work. "
+                "With my background in backend systems and API performance, I think "
+                "there could be a strong fit here. I would welcome the chance to "
+                "learn more about the position and share how my experience aligns "
+                "with what you're building. Thank you for your time, and I look "
+                "forward to hearing from you. Best regards."
+            )
         self.edited_texts.append(user)
         for key in self._unparseable:
             if key in user:
@@ -281,6 +301,71 @@ def test_run_tailoring_end_to_end_with_fakes(resume_version, storage, original, 
     assert "B.S. in Computer Science, State University" in result.patched_tex
     # A rewrite's plain-text `%` is re-escaped for LaTeX on the way back in.
     assert "Improved API p95 latency by 40\\%" in result.patched_tex
+
+
+def test_run_tailoring_skips_ranking_gracefully_when_embed_is_none(
+    resume_version, storage, original, tmp_path
+):
+    """``embed=None`` (no embeddings-capable provider configured, e.g. a
+    Groq/Anthropic-only setup) must not fail the run -- ranking only
+    decides processing order, never eligibility, so the run should proceed
+    with every eligible block still edited, just in natural document order.
+    """
+    llm = FakeLLMClient(SAFE_EDITS)
+
+    result = run_tailoring(
+        resume_version=resume_version,
+        jd_text=JD_TEXT,
+        intensity="balanced",
+        locked_block_ids=set(),
+        deps=PipelineDeps(llm=llm, embed=None, storage=storage, workdir=tmp_path),
+    )
+
+    assert result.rejected_edits == []
+    assert len(result.change_report) == len(EDITABLE_SAFE_EDITS)
+
+
+def test_run_tailoring_survives_a_raw_exception_from_linkedin_message_generation(
+    resume_version, storage, tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    """Regression test for a real production incident: Groq's SDK raised
+    ``openai.RateLimitError`` (429) from inside
+    ``generate_linkedin_message``'s own ``llm.complete`` call, and because
+    the orchestrator only caught ``LinkedInMessageError``, that raw
+    provider-SDK exception propagated all the way out of ``run_tailoring``
+    and turned an otherwise fully-successful, already-compiled tailoring
+    run into an unhandled 500. The LinkedIn message is a non-critical bonus
+    feature and must never take the rest of a good run down with it.
+
+    Forces ``compiled.success`` via monkeypatch (not a real ``pdflatex``)
+    so the LinkedIn-generation branch, which is gated on compile success,
+    is actually reached in this sandbox.
+    """
+    from app.latex.compiler import CompileResult
+    from app.pipeline import orchestrator
+
+    monkeypatch.setattr(
+        orchestrator,
+        "compile_tex",
+        lambda tex, workdir: CompileResult(success=True, pdf_bytes=b"%PDF-fake", log=""),
+    )
+
+    llm = FakeLLMClient(SAFE_EDITS, raise_on_linkedin=True)
+
+    result = run_tailoring(
+        resume_version=resume_version,
+        jd_text=JD_TEXT,
+        intensity="balanced",
+        locked_block_ids=set(),
+        deps=deps_for(llm, storage, tmp_path),
+    )
+
+    # The run itself still succeeds end-to-end...
+    assert result.rejected_edits == []
+    assert len(result.change_report) == len(EDITABLE_SAFE_EDITS)
+    assert result.pdf_bytes == b"%PDF-fake"
+    # ...and the LinkedIn message degrades to None rather than crashing it.
+    assert result.linkedin_message is None
 
 
 @pytest.mark.requires_latex

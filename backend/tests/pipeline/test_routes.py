@@ -382,3 +382,18 @@ def test_resume_level_validation_failure_is_reported_as_failed_with_no_new_versi
     # No spurious version row was created.
     after = client.get(f"/resumes/{master_resume_id}/versions", headers=headers).json()
     assert len(after) == version_count_before
+
+
+def test_get_embedding_client_dependency_returns_none_for_non_openai_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression test: under a provider with no embeddings support (e.g.
+    Groq, Anthropic), the dependency must degrade to ``None`` rather than
+    raising -- a raise during dependency resolution would 503 every tailor
+    request before auth/ownership checks even run.
+    """
+    import app.config as config_module
+
+    monkeypatch.setattr(config_module.settings, "LLM_PROVIDER", "groq")
+
+    assert get_embedding_client_dependency() is None

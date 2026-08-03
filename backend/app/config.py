@@ -18,12 +18,12 @@ class Settings(BaseSettings):
         STORAGE_BACKEND: Where generated artifacts (PDFs, uploads) are
             stored, e.g. "local" or "s3".
         S3_BUCKET: Name of the S3 bucket used when STORAGE_BACKEND is "s3".
-        LLM_PROVIDER: Which LLM provider to use for tailoring, e.g.
-            "anthropic" or "openai". Defaults to "openai" to match
-            docker-compose.yml's default: embeddings (used by section
-            ranking on every tailoring run) are OpenAI-only today, so an
-            "anthropic" default would 503 every tailor request when the app
-            is run directly (``uvicorn app.main:app``) without an override.
+        LLM_PROVIDER: Which LLM provider to use for tailoring: "openai",
+            "anthropic", or "groq". Defaults to "openai" to match
+            docker-compose.yml's default. Embeddings (used by section
+            ranking) are OpenAI-only; under "anthropic" or "groq", ranking
+            is skipped gracefully rather than failing the tailoring run
+            (see ``app.pipeline.routes.get_embedding_client_dependency``).
         LLM_API_KEY: API key for the configured LLM provider.
         JWT_SECRET: Secret used to sign/verify auth JWTs.
         CORS_ORIGINS: Comma-separated list of origins allowed to make

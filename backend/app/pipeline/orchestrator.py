@@ -62,6 +62,11 @@ Ranking
 JD-relevant first, which matters once a run is budget/time limited), never
 *whether* a block is processed. Every eligible, unlocked block is edited on
 every run regardless of its section's score.
+
+When ``PipelineDeps.embed`` is ``None`` (the configured LLM provider has no
+embeddings support), ranking is skipped entirely and sections are processed
+in their natural document order -- this only affects processing order, not
+correctness, since ranking was never load-bearing for eligibility.
 """
 
 from __future__ import annotations
@@ -80,7 +85,7 @@ from app.latex.compiler import compile_tex
 from app.latex.json_model import ResumeJSON, to_resume_json
 from app.latex.parser import parse_tex
 from app.latex.reassembler import reassemble
-from app.linkedin.message import LinkedInMessageError, generate_linkedin_message
+from app.linkedin.message import generate_linkedin_message
 from app.llm.block_editor import BlockEditError, BlockEditResult, edit_block
 from app.llm.client import LLMClient
 from app.jd.analyzer import analyze_jd
@@ -142,11 +147,14 @@ class PipelineDeps:
     Passed as one object so tests can swap in fakes for all of it, and so
     adding a dependency later doesn't churn the ``run_tailoring`` signature.
     ``storage`` is only consulted when the version's ``json_snapshot`` is
-    empty (see :func:`load_resume_json`).
+    empty (see :func:`load_resume_json`). ``embed`` is ``None`` when the
+    configured LLM provider has no embeddings support (e.g. Anthropic,
+    Groq) -- section ranking is skipped in that case; see the "Ranking"
+    section of this module's docstring.
     """
 
     llm: LLMClient
-    embed: EmbeddingClient
+    embed: EmbeddingClient | None
     storage: ResumeStorage
     workdir: Path
 
@@ -296,14 +304,17 @@ def run_tailoring(
     sense to spend on a run that actually produced a usable resume. The
     LinkedIn message is also a best-effort bonus feature (see
     ``app.linkedin.message`` module docstring): if
-    ``generate_linkedin_message`` raises ``LinkedInMessageError`` after
-    exhausting its own retry/fallback logic, that failure is swallowed here
-    and ``linkedin_message`` is left ``None`` rather than failing the whole
-    tailoring run over a non-critical feature.
+    ``generate_linkedin_message`` raises for any reason -- our own
+    ``LinkedInMessageError`` after exhausting its retry/fallback logic, or
+    an arbitrary provider-SDK exception (rate limit, timeout, transient
+    network error) surfacing straight out of ``deps.llm.complete`` -- that
+    failure is swallowed here and ``linkedin_message`` is left ``None``
+    rather than failing the whole tailoring run over a non-critical
+    feature.
     """
     original = load_resume_json(resume_version, deps.storage)
     jd = analyze_jd(jd_text, deps.llm)
-    ranked = rank_sections(original, jd, deps.embed)
+    ranked = rank_sections(original, jd, deps.embed) if deps.embed is not None else []
 
     staged: dict[str, str] = {}
     accepted: list[BlockEditResult] = []
@@ -370,11 +381,15 @@ def run_tailoring(
                 recruiter_name or hiring_manager_name,
                 deps.llm,
             )
-        except LinkedInMessageError:
+        except Exception:
             # Best-effort bonus feature -- see the docstring above. A run
             # that produced a perfectly good tailored resume should not be
             # turned into a failure just because the recruiter outreach
-            # message couldn't be generated.
+            # message couldn't be generated. Deliberately broad: besides
+            # our own `LinkedInMessageError`, `deps.llm.complete` can raise
+            # arbitrary provider-SDK exceptions (rate limits, timeouts,
+            # transient network errors) that have no business crashing an
+            # otherwise-successful tailoring run over a non-critical extra.
             linkedin_message = None
 
     return TailoringResult(
