@@ -51,7 +51,12 @@ from app.db.session import get_db
 from app.embeddings.client import EmbeddingClient, EmbeddingClientError, OpenAIEmbeddingClient
 from app.jd.extractors import JDExtractionError, extract_text
 from app.llm.client import LLMClient, get_llm_client
-from app.pipeline.orchestrator import PipelineDeps, run_tailoring
+from app.pipeline.orchestrator import (
+    PipelineDeps,
+    apply_selected_edits,
+    load_resume_json,
+    run_tailoring,
+)
 from app.resumes.service import (
     ResumeVersionNotFoundError,
     create_version_from_pipeline_result,
@@ -66,6 +71,24 @@ class TailorResumeResponse(BaseModel):
     """Response body after kicking off a tailoring run."""
 
     run_id: str
+
+
+class FinalizeRunRequest(BaseModel):
+    """Request body for finalizing a run: which already-validated edits to
+    actually keep. Any edit not listed here is reverted to its original
+    wording -- never partially applied, never re-validated (every edit in
+    the run's change_report already passed validation when the run first
+    completed).
+    """
+
+    accepted_block_ids: list[str]
+
+
+class FinalizeRunResponse(BaseModel):
+    """Response body after finalizing a run's edit selection."""
+
+    new_version_id: str
+    change_report: list[dict]
 
 
 class TailoringRunResponse(BaseModel):
@@ -352,4 +375,85 @@ def get_run(
         new_version_id=run.output_version_id,
         change_report=payload.get("change_report"),
         rejected_edits=payload.get("rejected_edits"),
+    )
+
+
+@router.post("/runs/{run_id}/finalize", response_model=FinalizeRunResponse)
+def finalize_run(
+    run_id: str,
+    body: FinalizeRunRequest,
+    db: Session = Depends(get_db),
+    storage: ResumeStorage = Depends(get_storage),
+    user: User = Depends(get_current_user),
+) -> FinalizeRunResponse:
+    """Keep only a user-approved subset of a completed run's already-
+    validated edits, persisting the result as a new ``ResumeVersion`` and
+    re-pointing this run at it.
+
+    Every edit named in ``accepted_block_ids`` already passed
+    ``validate_edit``/``validate_resume`` when the run first completed --
+    this never re-validates or accepts new, unreviewed content; it only
+    decides which already-approved edits to keep. Any edit not accepted
+    reverts to its original wording in the new version.
+
+    Ownership is checked the same way as ``GET /runs/{run_id}``: a run
+    belonging to another user 404s, never 403.
+    """
+    run = (
+        db.query(TailoringRun)
+        .join(ResumeVersion, TailoringRun.resume_version_id == ResumeVersion.id)
+        .join(MasterResume, ResumeVersion.master_resume_id == MasterResume.id)
+        .filter(TailoringRun.id == run_id, MasterResume.user_id == user.id)
+        .first()
+    )
+    if run is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tailoring run not found")
+
+    if run.status != TailoringRunStatus.COMPLETE or run.output_version_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Run has no completed, applied edits to finalize a selection from.",
+        )
+
+    diff_report = (
+        db.query(Report)
+        .filter(Report.tailoring_run_id == run.id, Report.kind == ReportKind.DIFF)
+        .first()
+    )
+    change_report = (diff_report.payload_json if diff_report is not None else {}).get(
+        "change_report"
+    ) or []
+
+    source_version = db.query(ResumeVersion).filter(ResumeVersion.id == run.resume_version_id).one()
+    original = load_resume_json(source_version, storage)
+
+    with tempfile.TemporaryDirectory() as workdir:
+        result = apply_selected_edits(
+            original, change_report, set(body.accepted_block_ids), Path(workdir)
+        )
+        new_version = create_version_from_pipeline_result(db, storage, user, source_version, result)
+
+        rejected_edits = (diff_report.payload_json if diff_report is not None else {}).get(
+            "rejected_edits"
+        ) or []
+        new_payload = {
+            "change_report": [entry.model_dump(mode="json") for entry in result.change_report],
+            "rejected_edits": rejected_edits,
+        }
+        # Update the existing DIFF report row in place rather than
+        # `save_report` (which always inserts) -- a second row for the same
+        # run_id/kind would make every `.first()` lookup elsewhere
+        # (`GET /runs/{run_id}`, the diff-report download route) ambiguous
+        # between the pre- and post-finalize payload, since none of them
+        # order by `created_at`.
+        if diff_report is not None:
+            diff_report.payload_json = new_payload
+        else:
+            save_report(db, run.id, ReportKind.DIFF, new_payload)
+        run.output_version_id = new_version.id
+        db.commit()
+
+    return FinalizeRunResponse(
+        new_version_id=new_version.id,
+        change_report=[entry.model_dump(mode="json") for entry in result.change_report],
     )

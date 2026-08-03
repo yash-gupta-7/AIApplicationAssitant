@@ -384,6 +384,146 @@ def test_resume_level_validation_failure_is_reported_as_failed_with_no_new_versi
     assert len(after) == version_count_before
 
 
+class TwoEditFakeLLMClient(FakeLLMClient):
+    """Like ``FakeLLMClient``, but returns a specific truthful rewrite for
+    two keyed blocks (so a run produces a deterministic, 2-entry
+    ``change_report`` to finalize a subset of), falling back to the default
+    echo-as-no-op behavior for every other block.
+    """
+
+    _EDITS = {
+        "40\\%": (
+            "Improved API p95 latency by 40% through caching.",
+            "Led with the latency win.",
+        ),
+        "billing": (
+            "Drove migration of the billing pipeline to event-driven ingestion.",
+            "Emphasized migration ownership.",
+        ),
+    }
+
+    def complete(self, system: str, user: str, *, max_tokens: int) -> str:
+        if "job description analyzer" not in system:
+            for key, (updated, reason) in self._EDITS.items():
+                if key in user:
+                    return json.dumps({"updated_text": updated, "reason": reason})
+        return super().complete(system, user, max_tokens=max_tokens)
+
+
+def test_finalize_run_keeps_only_accepted_edits_and_reverts_the_rest(
+    client: TestClient, session_factory
+) -> None:
+    """``POST /runs/{run_id}/finalize`` with one of two accepted edits must
+    persist a new version where the accepted block is tailored and the
+    rejected one reverts to its original wording -- not partially applied,
+    not re-validated.
+    """
+    app.dependency_overrides[get_llm_client_dependency] = lambda: TwoEditFakeLLMClient()
+
+    token = _signup_and_get_token(client)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    upload_response = client.post(
+        "/resumes",
+        headers=headers,
+        data={"name": "My Resume"},
+        files={"file": ("sample_resume.tex", FIXTURE_PATH.read_bytes(), "application/x-tex")},
+    )
+    assert upload_response.status_code == 201, upload_response.text
+    master_resume_id = upload_response.json()["master_resume_id"]
+    version_id = client.get(
+        f"/resumes/{master_resume_id}/versions", headers=headers
+    ).json()[0]["id"]
+
+    tailor_response = client.post(
+        f"/resumes/{version_id}/tailor",
+        headers=headers,
+        data={"jd_text": JD_TEXT, "intensity": "balanced", "locked_block_ids": ""},
+    )
+    assert tailor_response.status_code == 201, tailor_response.text
+    run_id = tailor_response.json()["run_id"]
+
+    run_payload = client.get(f"/runs/{run_id}", headers=headers).json()
+    assert run_payload["status"] == "complete"
+    change_report = run_payload["change_report"]
+    # The two keyed edits were accepted by the validator (a third,
+    # unrelated block may also appear: the default echo fake's fallback
+    # behavior produces a real, harmless escape-unescape "edit" for any
+    # block containing a LaTeX escape sequence -- not relevant here).
+    latency_entry = next(e for e in change_report if "40%" in e["updated"])
+    billing_entry = next(e for e in change_report if "billing" in e["updated"])
+
+    finalize_response = client.post(
+        f"/runs/{run_id}/finalize",
+        headers=headers,
+        json={"accepted_block_ids": [latency_entry["block_id"]]},
+    )
+    assert finalize_response.status_code == 200, finalize_response.text
+    finalize_payload = finalize_response.json()
+    new_version_id = finalize_payload["new_version_id"]
+    assert new_version_id != version_id
+    # Only the accepted edit survives in the finalized change report.
+    assert [e["block_id"] for e in finalize_payload["change_report"]] == [
+        latency_entry["block_id"]
+    ]
+
+    db = session_factory()
+    try:
+        new_version = db.query(ResumeVersion).filter(ResumeVersion.id == new_version_id).one()
+        snapshot = ResumeJSON.model_validate(new_version.json_snapshot)
+        blocks_by_id = {b.id: b for s in snapshot.sections for b in s.blocks}
+        # Accepted edit made it into the persisted resume. The stored block
+        # text is LaTeX-shaped (re-escaped on the way back through
+        # `reassemble`), while `updated` in the diff report is plain, so
+        # compare on content rather than exact escaping.
+        assert "40\\%" in blocks_by_id[latency_entry["block_id"]].text
+        assert "caching" in blocks_by_id[latency_entry["block_id"]].text
+        # ...but the rejected one reverted to its ORIGINAL wording, not the
+        # LLM's proposed (and available, validator-approved) rewrite.
+        assert blocks_by_id[billing_entry["block_id"]].text == billing_entry["original"]
+        assert "Drove migration" not in blocks_by_id[billing_entry["block_id"]].text
+    finally:
+        db.close()
+
+    # GET /runs/{run_id} now reflects the finalized selection, not the
+    # original full set -- exercising the "update in place, don't insert a
+    # second DIFF report row" fix directly.
+    refreshed = client.get(f"/runs/{run_id}", headers=headers).json()
+    assert refreshed["new_version_id"] == new_version_id
+    assert [e["block_id"] for e in refreshed["change_report"]] == [latency_entry["block_id"]]
+
+
+def test_finalize_run_requires_ownership(client: TestClient) -> None:
+    app.dependency_overrides[get_llm_client_dependency] = lambda: TwoEditFakeLLMClient()
+
+    owner_token = _signup_and_get_token(client, email="owner@example.com")
+    owner_headers = {"Authorization": f"Bearer {owner_token}"}
+    upload_response = client.post(
+        "/resumes",
+        headers=owner_headers,
+        data={"name": "My Resume"},
+        files={"file": ("sample_resume.tex", FIXTURE_PATH.read_bytes(), "application/x-tex")},
+    )
+    version_id = client.get(
+        f"/resumes/{upload_response.json()['master_resume_id']}/versions", headers=owner_headers
+    ).json()[0]["id"]
+    tailor_response = client.post(
+        f"/resumes/{version_id}/tailor",
+        headers=owner_headers,
+        data={"jd_text": JD_TEXT, "intensity": "balanced", "locked_block_ids": ""},
+    )
+    run_id = tailor_response.json()["run_id"]
+
+    other_token = _signup_and_get_token(client, email="other@example.com")
+    other_headers = {"Authorization": f"Bearer {other_token}"}
+    response = client.post(
+        f"/runs/{run_id}/finalize",
+        headers=other_headers,
+        json={"accepted_block_ids": []},
+    )
+    assert response.status_code == 404
+
+
 def test_get_embedding_client_dependency_returns_none_for_non_openai_provider(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

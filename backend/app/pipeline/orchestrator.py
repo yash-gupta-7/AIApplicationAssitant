@@ -272,6 +272,47 @@ def _apply_edits(resume: ResumeJSON, edits: dict[str, str]) -> ResumeJSON:
     return candidate
 
 
+def apply_selected_edits(
+    original: ResumeJSON,
+    change_report: list[dict],
+    accepted_block_ids: set[str],
+    workdir: Path,
+) -> TailoringResult:
+    """Rebuild a tailored resume keeping only a user-approved subset of a
+    completed run's already-validated edits; every other edited block
+    reverts to its original text.
+
+    ``change_report`` is a completed run's already-persisted diff-report
+    payload (``{block_id, original, updated, reason, word_diff}`` dicts,
+    per ``app.diffing.diff_engine.ChangeReportEntry``) -- every entry in it
+    already passed ``validate_edit``/``validate_resume`` when the run first
+    ran, so there is no re-validation here. This only decides which of
+    those already-approved edits to actually keep; a user rejecting an
+    edit is choosing to keep the original wording, never introducing new,
+    unvalidated content.
+    """
+    staged = {
+        entry["block_id"]: entry["updated"]
+        for entry in change_report
+        if entry["block_id"] in accepted_block_ids
+    }
+    patched_tex = reassemble(original, staged)
+    compiled = compile_tex(patched_tex, workdir)
+    new_resume_json = to_resume_json(parse_tex(patched_tex), patched_tex)
+    _restore_locked_flags(original, new_resume_json)
+
+    kept = [entry for entry in change_report if entry["block_id"] in accepted_block_ids]
+
+    return TailoringResult(
+        new_resume_json=new_resume_json,
+        patched_tex=patched_tex,
+        pdf_bytes=compiled.pdf_bytes,
+        change_report=kept,
+        rejected_edits=[],
+        compile_log=compiled.log,
+    )
+
+
 def run_tailoring(
     resume_version: ResumeVersion,
     jd_text: str,

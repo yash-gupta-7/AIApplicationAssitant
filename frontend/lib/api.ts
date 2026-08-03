@@ -161,6 +161,11 @@ export interface TailoringRunResponse {
   rejected_edits: string[] | null;
 }
 
+export interface FinalizeRunResponse {
+  new_version_id: string;
+  change_report: ChangeReportEntry[];
+}
+
 // --- Report types (see backend/app/ats/report.py and
 // backend/app/quality/analyzer.py) --------------------------------------
 
@@ -386,6 +391,23 @@ export async function getRun(runId: string): Promise<TailoringRunResponse> {
     headers: { ...authHeaders() },
   });
   return handleResponse<TailoringRunResponse>(res);
+}
+
+/** Keep only a user-approved subset of a completed run's already-validated
+ * edits (`POST /runs/{run_id}/finalize`); every other edit reverts to its
+ * original wording in a newly-persisted resume version. This never
+ * re-validates or submits new content -- only decides which already-passed
+ * edits to keep. */
+export async function finalizeRun(
+  runId: string,
+  acceptedBlockIds: string[]
+): Promise<FinalizeRunResponse> {
+  const res = await fetch(`${API_URL}/runs/${runId}/finalize`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHeaders() },
+    body: JSON.stringify({ accepted_block_ids: acceptedBlockIds }),
+  });
+  return handleResponse<FinalizeRunResponse>(res);
 }
 
 // --- Report artifacts (Task 22's download endpoints; see the discrepancy

@@ -41,6 +41,7 @@ import {
   ApiError,
   clearToken,
   downloadArtifact,
+  finalizeRun,
   getAtsReport,
   getLinkedInMessage,
   getQualityReport,
@@ -88,6 +89,15 @@ export default function ReviewPage() {
   const [error, setError] = useState<string | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
 
+  // Every change_report entry already passed the backend validator, so
+  // defaulting to "accepted" means the finalized resume matches today's
+  // behavior (all validated edits applied) until the user opts specific
+  // ones out.
+  const [acceptedBlockIds, setAcceptedBlockIds] = useState<Set<string>>(new Set());
+  const [finalizing, setFinalizing] = useState(false);
+  const [finalizeError, setFinalizeError] = useState<string | null>(null);
+  const [finalizedVersionId, setFinalizedVersionId] = useState<string | null>(null);
+
   useEffect(() => {
     if (!getToken()) {
       router.push("/login");
@@ -102,8 +112,10 @@ export default function ReviewPage() {
       try {
         const run = await getRun(runId);
         if (cancelled) return;
-        setChangeReport(run.change_report ?? []);
+        const entries = run.change_report ?? [];
+        setChangeReport(entries);
         setRejectedEdits(run.rejected_edits ?? []);
+        setAcceptedBlockIds(new Set(entries.map((entry) => entry.block_id)));
 
         const [ats, quality, linkedin] = await Promise.all([
           fetchOptional(() => getAtsReport(runId)),
@@ -153,6 +165,39 @@ export default function ReviewPage() {
     }
   }
 
+  function toggleAccepted(blockId: string) {
+    setFinalizedVersionId(null);
+    setAcceptedBlockIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(blockId)) {
+        next.delete(blockId);
+      } else {
+        next.add(blockId);
+      }
+      return next;
+    });
+  }
+
+  function acceptAll() {
+    setFinalizedVersionId(null);
+    setAcceptedBlockIds(new Set(changeReport.map((entry) => entry.block_id)));
+  }
+
+  async function handleFinalize() {
+    setFinalizing(true);
+    setFinalizeError(null);
+    try {
+      const result = await finalizeRun(runId, Array.from(acceptedBlockIds));
+      setFinalizedVersionId(result.new_version_id);
+    } catch (err) {
+      setFinalizeError(
+        err instanceof ApiError ? err.message : "Failed to save your selection."
+      );
+    } finally {
+      setFinalizing(false);
+    }
+  }
+
   if (loading) {
     return (
       <main className="min-h-screen p-12">
@@ -177,7 +222,19 @@ export default function ReviewPage() {
         <h1 className="text-2xl font-bold">Review your tailored resume</h1>
 
         <section className="flex flex-col gap-4" data-testid="change-report-section">
-          <h2 className="text-xl font-semibold">Changes</h2>
+          <div className="flex items-center justify-between">
+            <h2 className="text-xl font-semibold">Changes</h2>
+            {changeReport.length > 0 && (
+              <button
+                type="button"
+                onClick={acceptAll}
+                data-testid="accept-all-button"
+                className="rounded border border-gray-300 px-3 py-1.5 text-sm hover:bg-gray-50"
+              >
+                Accept all
+              </button>
+            )}
+          </div>
 
           {changeReport.length === 0 && rejectedEdits.length === 0 && (
             <p className="text-gray-500" data-testid="no-changes">
@@ -186,7 +243,12 @@ export default function ReviewPage() {
           )}
 
           {changeReport.map((entry) => (
-            <ChangeExplanationCard key={entry.block_id} entry={entry} />
+            <ChangeExplanationCard
+              key={entry.block_id}
+              entry={entry}
+              accepted={acceptedBlockIds.has(entry.block_id)}
+              onToggle={() => toggleAccepted(entry.block_id)}
+            />
           ))}
 
           {rejectedEdits.length > 0 && (
@@ -195,6 +257,34 @@ export default function ReviewPage() {
               {rejectedEdits.map((text, index) => (
                 <RejectedEditBadge key={index} text={text} index={index} />
               ))}
+            </div>
+          )}
+
+          {changeReport.length > 0 && (
+            <div className="flex flex-col gap-2 pt-2 border-t">
+              <p className="text-sm text-gray-500">
+                {acceptedBlockIds.size} of {changeReport.length} change
+                {changeReport.length === 1 ? "" : "s"} selected to keep.
+              </p>
+              {finalizeError && (
+                <p className="text-red-600" role="alert" data-testid="finalize-error">
+                  {finalizeError}
+                </p>
+              )}
+              {finalizedVersionId && (
+                <p className="text-green-700" data-testid="finalize-success">
+                  Saved as a new resume version.
+                </p>
+              )}
+              <button
+                type="button"
+                onClick={handleFinalize}
+                disabled={finalizing}
+                data-testid="finalize-button"
+                className="self-start rounded bg-black text-white px-4 py-2 text-sm font-medium hover:bg-gray-800 disabled:opacity-50"
+              >
+                {finalizing ? "Saving..." : "Save selection"}
+              </button>
             </div>
           )}
         </section>
