@@ -248,8 +248,30 @@ advocate advocates advocated advocating
 promote promotes promoted promoting
 allocate allocates allocated allocating
 forge forges forged forging
+leverage leverages leveraged leveraging
+utilize utilizes utilized utilizing
+demonstrate demonstrates demonstrated demonstrating
+showcase showcases showcased showcasing
+expertise proficiency knowledge background
+focus focused focusing strong solid deep extensive broad
+foundation foundations solution solutions
+principle principles approach approaches methodology methodologies
+performance handle handles handled handling
+daily weekly monthly quarterly annually regularly
+preserve preserves preserved preserving
+robust effective efficient seamless
 """.split()
 )
+
+# The block above is a deliberate, moderate loosening (added after live
+# testing showed a fast, smaller model's generic connector/filler wording
+# -- "leveraging", "expertise", "demonstrating" and similar -- being
+# rejected as fabrication on nearly every edit). These are words that
+# describe HOW something was phrased, not WHAT was done: no proper noun,
+# named technology, or number is whitelisted here, so a genuinely
+# fabricated skill, tool, or metric is still caught. If real fabrications
+# start slipping through via this list, trim it back rather than adding
+# more words to "fix" a specific rejection.
 
 # Recognizable skill/technology terms. Purely a *label*: a word already
 # has to fail the stopword check (above) to be considered a claim at all,
@@ -314,6 +336,22 @@ def _singular(word: str) -> str:
     if len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
         return word[:-1]
     return word
+
+
+def _is_stopword(word: str) -> bool:
+    """Whether ``word`` (already lowercased) is common English vocabulary
+    not requiring traceability.
+
+    Checks both the word as-is and its ``_singular()`` form, in that order.
+    A word already in its canonical singular form must never be dropped by
+    ``_singular()``'s own de-pluralization guess -- e.g. "this" and "focus"
+    both end in a bare "s" and are already listed in ``_STOPWORDS``
+    verbatim, but naive de-pluralization mangles them ("this" -> "thi",
+    "focus" -> "focu") before the *singularized* form is ever checked,
+    so relying on that check alone would silently treat correctly-spelled
+    stopwords as untraceable claims.
+    """
+    return word in _STOPWORDS or _singular(word) in _STOPWORDS
 
 
 def _word_tokens(text: str) -> list[str]:
@@ -390,7 +428,7 @@ def _hyphen_reword_allowed(token: str, allowed_words: set[str]) -> bool:
         return False
     return all(
         _singular(part) in allowed_words
-        or _singular(part) in _STOPWORDS
+        or _is_stopword(part)
         or part in _CONTRACTION_FRAGMENTS
         for part in parts
     )
@@ -409,7 +447,7 @@ def _claims(text: str) -> list[tuple[str, str]]:
     claims: list[tuple[str, str]] = []
     for word in _word_tokens(text):
         lowered = word.lower()
-        if _singular(lowered) in _STOPWORDS:
+        if _is_stopword(lowered):
             continue
         if lowered in _TECH_TERMS:
             claims.append(("technology", word))
@@ -440,9 +478,9 @@ def _number_contexts(text: str) -> dict[str, list[set[str]]]:
         if not numbers_here:
             continue
         content = {
-            singular
+            _singular(lowered)
             for w in _words(clause)
-            if (singular := _singular(w.lower())) not in _STOPWORDS
+            if not _is_stopword(lowered := w.lower())
         }
         for number in numbers_here:
             contexts.setdefault(number, []).append(content)

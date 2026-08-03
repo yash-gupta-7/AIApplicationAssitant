@@ -352,3 +352,60 @@ def test_validate_resume_rejects_length_drop_over_threshold() -> None:
 
     assert validation.passed is False
     assert any("word count" in v.lower() for v in validation.violations)
+
+
+def test_validate_edit_accepts_generic_connector_and_filler_wording() -> None:
+    """Regression test for a real over-rejection found in live testing: a
+    fast model's generic connector/filler wording ("leveraging",
+    "expertise", "demonstrating", "strong", "focus") was being rejected as
+    fabrication on nearly every edit, even when the rewrite introduced no
+    new fact, technology, or metric.
+    """
+    original = make_block(
+        "Reduced API p95 latency by 40% through query optimization and caching."
+    )
+    result = make_result(
+        original,
+        "Demonstrated strong expertise in query optimization and caching, "
+        "leveraging this focus to reduce API p95 latency by 40%.",
+    )
+
+    validation = validate_edit(original, result)
+
+    assert validation.passed is True, validation.violations
+
+
+def test_validate_edit_still_rejects_named_technology_alongside_filler_wording() -> None:
+    """The loosening above must not create a blanket exemption -- a
+    specific, fabricated technology name must still be caught even when
+    it's wrapped in now-whitelisted filler wording.
+    """
+    original = make_block(
+        "Designed and shipped a distributed job-scheduling service handling 2M+ tasks/day."
+    )
+    result = make_result(
+        original,
+        "Designed and shipped a distributed job-scheduling service, "
+        "leveraging Python and cloud infrastructure to handle tasks daily, "
+        "demonstrating strong expertise in scalable backend technologies.",
+    )
+
+    validation = validate_edit(original, result)
+
+    assert validation.passed is False
+    assert any("Python" in v for v in validation.violations)
+
+
+def test_singular_normalization_does_not_break_stopwords_ending_in_bare_s() -> None:
+    """Regression test for the bug the fix above surfaced: naive
+    de-pluralization ("focus" -> "focu", "this" -> "thi") was mangling
+    already-canonical stopwords before the stopword-set lookup, so
+    literal, correctly-spelled common words were flagged as
+    unrecognized/fabricated claims.
+    """
+    original = make_block("Built a small internal tool for the team.")
+    result = make_result(original, "Built this small internal tool with focus for the team.")
+
+    validation = validate_edit(original, result)
+
+    assert validation.passed is True, validation.violations
